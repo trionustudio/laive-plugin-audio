@@ -1,0 +1,48 @@
+name: Build Instalador macOS (.pkg)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: macOS (.pkg + CoreAudio HAL)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Instalar Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Configurar Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: 'ui/package-lock.json'
+
+      - name: Compilar e gerar instalador macOS (.pkg)
+        run: |
+          chmod +x installer/build-macos-pkg.sh
+          bash installer/build-macos-pkg.sh
+
+      - name: Publicar instalador como Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LaiveAudioDriver-macOS-pkg
+          path: dist/LaiveAudioDriver-*-macOS.pkg
+          if-no-files-found: error
+
+      - name: Publicar GitHub Release (em tags v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/LaiveAudioDriver-*-macOS.pkg
+            dist/LaiveAudioDriver-Setup-*-x64.exe

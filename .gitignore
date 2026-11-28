@@ -13,8 +13,9 @@ drivers/**/*.driver
 drivers/**/*.dll
 drivers/**/*.pdb
 
-# Installer staging (keeps dist/*.exe tracked)
+# Installer staging (keeps dist/*.exe and dist/*.pkg tracked)
 dist/stage
+dist/macos-stage
 
 # OS / IDE
 .DS_Store
