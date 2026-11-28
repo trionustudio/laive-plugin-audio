@@ -1,0 +1,4 @@
+[package]
+name = "laive-installer"
+version.workspace = true
+edition.workspace = true

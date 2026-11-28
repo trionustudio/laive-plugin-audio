@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/laive-core",
+    "crates/laive-dsp",
+    "crates/laive-x32",
+    "crates/laive-server",
+    "crates/laive-asio-win",
+    "crates/laive-installer",
+    "crates/laive-desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.43", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+thiserror = "2.0"
+uuid = { version = "1.12", features = ["v4", "serde"] }
+
+# Crate de bindings gigante (dependencia do wry): sem otimizacao evita estourar memoria ao compilar.
+[profile.release.package.windows]
+opt-level = 0
