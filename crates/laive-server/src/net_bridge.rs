@@ -1197,7 +1197,11 @@ mod tests {
             let mut n = 0u64;
             while !dstop.load(Ordering::Relaxed) {
                 let due = t0 + Duration::from_secs_f64(n as f64 * 240.0 / (48_000.0 * 1.00008));
-                thread::sleep(due.saturating_duration_since(Instant::now()));
+                // A placa de verdade é movida por interrupção de hardware, sem o agrupamento de timers do macOS
+                // (`sleep(1 ms)` dura ~10 ms no runner macOS): espera o prazo girando, para o relógio simulado ser preciso.
+                while Instant::now() < due {
+                    thread::yield_now();
+                }
                 n += 1;
                 let mut q = dq.lock().unwrap();
                 let mut p = dp.lock().unwrap();
@@ -1227,9 +1231,7 @@ mod tests {
 
         let (audio, starves) = &*played.lock().unwrap();
         assert!(audio.len() > 5 * 48_000, "tocou {} frames, faltas {}; {sleep_info}; origem: {src:?}; destino: {dst:?}", audio.len(), starves.len());
-        // shortcut: runner compartilhado do CI tem jitter de agendamento ausente na máquina local; revisar se ficar flaky fora do CI.
-        let max_starves = if std::env::var_os("CI").is_some() { 30 } else { 2 };
-        assert!(starves.len() <= max_starves, "a placa ficou sem áudio {} vezes; tocou {} frames; {sleep_info}; origem: {src:?}; destino: {dst:?}", starves.len(), audio.len());
+        assert!(starves.len() <= 2, "a placa ficou sem áudio {} vezes; tocou {} frames; {sleep_info}; origem: {src:?}; destino: {dst:?}", starves.len(), audio.len());
         let tail = &audio[2 * 48_000..4 * 48_000];
         let crossings = tail.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
         assert!((680..=900).contains(&crossings), "440 Hz por 2 s esperado, cruzamentos = {crossings}");
