@@ -340,6 +340,7 @@ Secrets exigidos para releases por tag:
 
 Toda a documentação detalhada está em [`Docs/`](Docs/README.md):
 
+- [**Manual de operação**](Docs/MANUAL-OPERACAO.md): instalação com dois Macs, configuração, mixagem, rotina de culto e solução de problemas
 - [Documento institucional](Docs/00-documento-institucional.md)
 - [Visão geral, topologias e requisitos](Docs/01-visao-geral-e-requisitos.md)
 - [Arquitetura de driver, motor de áudio e rede](Docs/02-arquitetura-driver-e-rede.md)

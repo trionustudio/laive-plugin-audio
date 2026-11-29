@@ -4,6 +4,13 @@ Esta pasta reúne a documentação institucional, arquitetural, de design e a es
 
 ---
 
+## Manual de Operação
+
+- [**Manual de Operação**](MANUAL-OPERACAO.md)
+  - Guia de consulta da equipe: topologia com dois Macs, instalação, configuração, mixagem, cenas, alertas, rotina de culto e solução de problemas.
+
+---
+
 ## Documento Institucional e Visão de Produto
 
 - [**00 — Documento Institucional**](00-documento-institucional.md)
