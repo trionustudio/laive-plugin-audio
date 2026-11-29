@@ -1229,7 +1229,7 @@ mod tests {
         assert!(audio.len() > 5 * 48_000, "tocou {} frames, faltas {}; {sleep_info}; origem: {src:?}; destino: {dst:?}", audio.len(), starves.len());
         // shortcut: runner compartilhado do CI tem jitter de agendamento ausente na máquina local; revisar se ficar flaky fora do CI.
         let max_starves = if std::env::var_os("CI").is_some() { 30 } else { 2 };
-        assert!(starves.len() <= max_starves, "a placa ficou sem áudio {} vezes", starves.len());
+        assert!(starves.len() <= max_starves, "a placa ficou sem áudio {} vezes; tocou {} frames; {sleep_info}; origem: {src:?}; destino: {dst:?}", starves.len(), audio.len());
         let tail = &audio[2 * 48_000..4 * 48_000];
         let crossings = tail.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
         assert!((680..=900).contains(&crossings), "440 Hz por 2 s esperado, cruzamentos = {crossings}");
