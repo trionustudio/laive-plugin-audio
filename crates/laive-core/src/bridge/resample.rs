@@ -1,5 +1,4 @@
-/// Reamostrador multicanal (cúbico de Catmull-Rom) com razão variável. A razão fica a ~1 ± 0,1 %:
-/// só compensa a diferença entre o relógio da fonte e o do consumidor.
+/// Reamostrador multicanal (cúbico de Catmull-Rom) para conversão de taxa e deriva de relógio.
 pub struct Resampler {
     channels: usize,
     /// Frames intercalados. O primeiro frame é o histórico exigido pelo interpolador.
@@ -50,7 +49,7 @@ impl Resampler {
             self.pos += ratio;
             n += 1;
         }
-        let consumed = (self.pos as usize).saturating_sub(1);
+        let consumed = (self.pos as usize).saturating_sub(1).min(self.frames().saturating_sub(1));
         if consumed >= 2048 {
             self.buf.drain(..consumed * ch);
             self.pos -= consumed as f64;

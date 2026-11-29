@@ -1,11 +1,11 @@
 # Módulo `laive-core` (`crates/laive-core`)
 
-Crate base do ecossistema **Laive Áudio Driver**. Não depende de hardware de áudio nem de servidor HTTP; concentra o modelo de dados do mixer, os contratos de comunicação WebSocket, o monitor de áudio por regras e o protocolo binário **Laive Bridge v2**.
+Crate base do ecossistema **Laive Áudio Driver**. Não depende de hardware de áudio nem de servidor HTTP; concentra o modelo de dados do mixer, os contratos de comunicação WebSocket, o monitor de áudio por regras e o protocolo binário **Laive Bridge v3**.
 
 ## Dependências Principais
 - `serde` / `serde_json` — serialização do estado e eventos WebSocket.
 - `thiserror` — tipagem de erros.
-- `ring` — primitivas criptográficas (**HMAC-SHA256** e **PBKDF2-SHA256**) para o transporte *Laive Bridge*.
+- `ring` — primitivas criptográficas (**ChaCha20-Poly1305** e **PBKDF2-SHA256**) para o transporte *Laive Bridge*.
 
 ---
 
@@ -38,9 +38,9 @@ Avaliador determinístico (sem IA) que recebe `(t_secs, &MeterFrame, &MixerState
 - `phase` (`Warn`): correlação L/R `< -0.3` (5 s / 5 s).
 - `ch_clip_{1..32}` (`Warn`): pico de canal `> -1.0 dBFS` (0,3 s / 3 s).
 
-### 4. `src/bridge/` — Protocolo Laive Bridge v2
+### 4. `src/bridge/` — Protocolo Laive Bridge v3
 Submódulo de transporte de áudio em rede local (UDP/PCM):
-- **`codec.rs`:** formato binário v2 (30 bytes de header little-endian + payload + 32 bytes HMAC-SHA256), derivação de chave via PBKDF2-SHA256 (100.000 iterações), tipos `Audio` (`float32` / `int24`), `Report`, `Announce` e `Subscribe`.
+- **`codec.rs`:** formato binário v3 (42 bytes de cabeçalho little-endian + payload cifrado + tag de 16 bytes), derivação de chave via PBKDF2-SHA256 (200.000 iterações), tipos `Audio` (`float32` / `int24`), `Report`, `Announce` e `Subscribe`.
 - **`jitter.rs`:** *Jitter Buffer* adaptativo com reordenação por sequência (suporte a wraparound de 32 bits), ocultação de perda (decaimento + fade-in) e alvo dinâmico entre 8 ms e 150 ms.
 - **`resample.rs`:** reamostrador cúbico com controle PI para compensar deriva de relógio (*clock drift*) entre máquinas e converter 44,1 kHz → 48 kHz.
 - **`receiver.rs`:** orquestra recepção, autenticação, jitter buffer e saída contínua para o `laive-server` no papel de **Destino**.

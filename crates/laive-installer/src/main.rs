@@ -1,47 +1,35 @@
-use std::fs;
-use std::process::Command;
+use std::process::ExitCode;
 
-const PAYLOAD_ZIP: &[u8] = include_bytes!("../../../dist/stage/payload.zip");
-const SETUP_PS1: &str = include_str!("../../../installer/setup.ps1");
+#[cfg(windows)]
+fn main() -> ExitCode {
+    use std::path::PathBuf;
+    use std::process::Command;
 
-fn main() {
-    let temp_dir = std::env::temp_dir().join("laive-audio-driver-setup");
-    let _ = fs::remove_dir_all(&temp_dir);
-    if let Err(e) = fs::create_dir_all(&temp_dir) {
-        eprintln!("Erro ao preparar pasta temporaria: {e}");
-        std::process::exit(1);
-    }
-
-    let zip_path = temp_dir.join("payload.zip");
-    let ps1_path = temp_dir.join("setup.ps1");
-
-    if let Err(e) = fs::write(&zip_path, PAYLOAD_ZIP) {
-        eprintln!("Erro ao extrair payload: {e}");
-        std::process::exit(1);
-    }
-    if let Err(e) = fs::write(&ps1_path, SETUP_PS1) {
-        eprintln!("Erro ao extrair script de instalacao: {e}");
-        std::process::exit(1);
-    }
-
-    let status = Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            &ps1_path.to_string_lossy(),
-        ])
-        .status();
-
-    let _ = fs::remove_dir_all(&temp_dir);
-
-    match status {
-        Ok(s) if s.success() => {}
-        Ok(s) => std::process::exit(s.code().unwrap_or(1)),
-        Err(e) => {
-            eprintln!("Erro ao executar instalador: {e}");
-            std::process::exit(1);
+    let Some(system_root) = std::env::var_os("SystemRoot") else {
+        eprintln!("SystemRoot is required to run the Windows installer builder.");
+        return ExitCode::FAILURE;
+    };
+    let powershell = PathBuf::from(system_root)
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../installer/build-installer.ps1");
+    match Command::new(powershell)
+        .args(["-NoProfile", "-File"])
+        .arg(script)
+        .args(std::env::args_os().skip(1))
+        .status()
+    {
+        Ok(status) if status.success() => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::FAILURE,
+        Err(error) => {
+            eprintln!("Could not start the installer build: {error}");
+            ExitCode::FAILURE
         }
     }
+}
+
+#[cfg(not(windows))]
+fn main() -> ExitCode {
+    eprintln!("Run installer/build-macos-pkg.sh on macOS to create the macOS package.");
+    ExitCode::FAILURE
 }

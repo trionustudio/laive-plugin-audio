@@ -109,27 +109,37 @@ export function useWebMonitor({ getToken }: Options): WebMonitorState {
       socket.binaryType = 'arraybuffer';
       wsRef.current = socket;
 
-      socket.onopen = () => {
+      const sendToken = (renewal: boolean) => {
         void getTokenRef.current()
           .then((token) => {
             if (socket.readyState !== WebSocket.OPEN) return;
             if (token) {
               socket.send(JSON.stringify({ type: 'auth', token }));
+            } else if (renewal) {
+              stop();
+              return;
             }
-            socket.send(JSON.stringify({ mode: modeRef.current }));
-            setActive(true);
+            if (!renewal) {
+              socket.send(JSON.stringify({ mode: modeRef.current }));
+              setActive(true);
+            }
           })
           .catch(() => {
             setError('Falha ao autenticar retorno de áudio.');
             stop();
           });
       };
+      socket.onopen = () => sendToken(false);
 
       socket.onmessage = (event: MessageEvent<ArrayBuffer | string>) => {
         if (typeof event.data === 'string') {
           if (event.data.includes('unauthorized')) {
             setError('Sessão sem permissão para monitoração.');
             stop();
+          } else if (event.data.includes('session_expired')) {
+            sendToken(true);
+          } else if (event.data.includes('session_renewed')) {
+            socket.send(JSON.stringify({ mode: modeRef.current }));
           }
           return;
         }
@@ -156,12 +166,12 @@ export function useWebMonitor({ getToken }: Options): WebMonitorState {
           offset += 4;
         }
 
-        if (workletRef.current) {
+        if (workletRef.current && ctxRef.current?.sampleRate === sampleRate) {
           workletRef.current.port.postMessage({ left, right }, [left.buffer, right.buffer]);
           return;
         }
 
-        // Fallback sem AudioWorklet (HTTP na rede local em navegadores mais antigos):
+        // AudioBufferSourceNode converte a taxa do PCM quando ela difere da taxa do contexto.
         const audioCtx = ctxRef.current;
         const gainNode = gainRef.current;
         if (!audioCtx || !gainNode) return;

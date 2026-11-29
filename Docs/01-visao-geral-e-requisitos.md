@@ -24,7 +24,7 @@ O **Laive Áudio Driver** resolve esse cenário substituindo tanto o transporte 
 
 ### 2.2. Cenário B — Distância Longa via Rede (*Laive Bridge* v2 — Perfil LAN)
 - Quando a X32 fica distante do computador da live (ex.: mesa no fundo do templo e PC/Mac da live em outra sala), o cabo USB não alcança.
-- O `laive-server` roda na máquina junto à X32 no papel de **Fonte** e envia o áudio pela **rede cabeada Gigabit** (protocolo binário **Laive Bridge v2** sobre UDP `7321`/`7322` com autenticação HMAC-SHA256) para outro `laive-server` no papel de **Destino** no PC do OBS/vMix.
+- O `laive-server` roda na máquina junto à X32 no papel de **Fonte** e envia o áudio pela **rede cabeada Gigabit** (protocolo binário **Laive Bridge v3** sobre UDP `7321`/`7322` com cifragem autenticada ChaCha20-Poly1305) para outro `laive-server` no papel de **Destino** no PC do OBS/vMix.
 - O Destino compensa *jitter* e deriva de relógio (*clock drift*) e escreve na memória compartilhada local (`Local\LaiveAudioShmV1`) para o driver ASIO entregar ao OBS/vMix.
 - **Vantagem:** substitui o Dante utilizando a infraestrutura Ethernet já existente, sem placa X-Dante e sem licença DVS.
 

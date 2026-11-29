@@ -399,10 +399,6 @@ pub struct ObsDiagnostics {
     pub virtual_cable_name: Option<String>,
 }
 
-fn default_true() -> bool {
-    true
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectionInfo {
     pub console_type: String,
@@ -415,6 +411,12 @@ pub struct ConnectionInfo {
     pub driver_target: String,
     pub recording: bool,
     pub recording_file: Option<String>,
+    #[serde(default)]
+    pub recording_error: Option<String>,
+    #[serde(default)]
+    pub input_error: Option<String>,
+    #[serde(default)]
+    pub output_error: Option<String>,
     pub input_device: String,
     pub output_device: String,
     pub available_inputs: Vec<String>,
@@ -433,7 +435,7 @@ pub struct ConnectionInfo {
     #[serde(default)]
     pub machine_profile: Option<MachineProfile>,
     /// Quando `true`, a saída local (fone WASAPI/CoreAudio) comuta para `Cue/PFL` se houver Solo ativo.
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub local_monitor_follow_solo: bool,
     /// Diagnóstico em tempo real de driver ASIO/CoreAudio, OBS e `obs-asio`.
     #[serde(default)]
@@ -876,7 +878,10 @@ impl MixerState {
                 driver_target: "OBS / vMix".to_string(),
                 recording: false,
                 recording_file: None,
-                input_device: "Simulação de Culto (Teste)".to_string(),
+                recording_error: None,
+                input_error: None,
+                output_error: None,
+                input_device: "Nenhuma entrada".to_string(),
                 output_device: "Padrão do Sistema (OBS / Monitor)".to_string(),
                 available_inputs: vec!["Simulação de Culto (Teste)".to_string()],
                 available_outputs: vec!["Padrão do Sistema (OBS / Monitor)".to_string()],
@@ -886,7 +891,7 @@ impl MixerState {
                 asio_shm_active: false,
                 bridge: BridgeStatus::default(),
                 machine_profile: None,
-                local_monitor_follow_solo: true,
+                local_monitor_follow_solo: false,
                 obs_diagnostics: ObsDiagnostics::default(),
             },
             spectrum_channel: 1,

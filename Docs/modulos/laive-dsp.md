@@ -15,9 +15,10 @@ Ponto de entrada do motor DSP:
 - **`process_block(&mut self, inputs: &[Vec<f32>], state: &MixerState) -> DspMixResult`:**
   1. Calcula RMS por canal para **Automixer de Fala** (`speech_automixer`) e **Auto-Ducking** (`auto_ducking` acionado por energia de canais com papel `Preacher`).
   2. Para cada canal: aplica `Trim`, **Assistente de Nível** (`level_assistant`), **HPF + EQ 3 bandas**, **Gate** fixo (~−38 dBFS, atenuação de 20 dB), **Compressor** (`Soft` / `Medium` / `Strong`), fader de canal + fader de subgrupo + `Mute`, `Pan` (lei de pan L/R) e envios para `FX1 Reverb` e `FX2 Delay`.
-  3. Soma retornos no barramento **Master `ST`** e, caso haja algum `solo_pfl` ativo, isola os canais/FX solados no barramento **Monitor `Cue/PFL`**.
+  3. Soma os retornos de reverb estéreo e delay no **Master `ST`**. O **Monitor `Cue/PFL`** ouve os canais em solo antes do fader, pan e subgrupo e os retornos FX em solo antes do fader de retorno.
   4. Aplica **Loudness Automático** (`loudness_auto`, integrador lento `T ≈ 6 s`, limite `±6 dB`), **Limiter Lookahead**, **Lip-Sync Delay** (`0–300 ms`) e mede **Loudness + True Peak + Correlação** no sinal final de saída.
-  5. Atualiza o analisador de espectro (`SpectrumAnalyzer`) apenas para o canal em foco (`spectrum_channel`).
+  5. Quando o tom de teste está ativo, usa 1 kHz como sinal de entrada do Master, sujeito a fader, mute, limiter e lip-sync.
+  6. Atualiza o analisador de espectro (`SpectrumAnalyzer`) apenas para o canal em foco (`spectrum_channel`).
 - Utilitários exportados: `db_to_gain(db)` e `gain_to_db(gain)`.
 
 ### 2. `src/eq.rs` — `EqChain`
@@ -47,3 +48,7 @@ Medição conforme **ITU-R BS.1770-4 / EBU R128** em `f64` (filtros biquad K-wei
 Analisador de espectro em tempo real para o canal em foco:
 - Janela **Hann** de `2048 pontos` (`FFT_SIZE = 2048`).
 - Agrupamento em `96 bandas` logarítmicas (`BANDS = 96`) entre `20 Hz` e `20 kHz` com suavização temporal e piso em `-100 dBFS`.
+
+### 6. `src/fx.rs` — Reverb e delay
+
+Os envios pós-fader alimentam dois processadores com filtro passa-altas ajustável. O reverb estéreo usa filtros em pente e difusão com decaimento ajustável. O delay usa linha de atraso de 50 ms a 5 s, realimentação e transição entre tempos de atraso. Mute e fader atuam na soma dos retornos ao Master.

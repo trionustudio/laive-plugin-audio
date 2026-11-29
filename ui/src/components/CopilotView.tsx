@@ -159,7 +159,8 @@ function Reply({ text, animate, onGrow }: { text: string; animate: boolean; onGr
 export function CopilotView({ getToken }: Props) {
   const [history, setHistory] = useState<ChatHistory>(EMPTY_HISTORY);
   const [loaded, setLoaded] = useState(false);
-  const [saveFailed, setSaveFailed] = useState(false);
+  const [syncError, setSyncError] = useState<'load' | 'save' | 'conflict' | null>(null);
+  const [loadAttempt, setLoadAttempt] = useState(0);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [input, setInput] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -172,43 +173,79 @@ export function CopilotView({ getToken }: Props) {
   const tokenRef = useRef(getToken);
   tokenRef.current = getToken;
   const historyRef = useRef(history);
-  historyRef.current = history;
-  const dirtyRef = useRef(false);
+  const savedRef = useRef(history);
+  const revisionRef = useRef<string | null | undefined>(undefined);
+  const syncInProgress = useRef(false);
+  const conflicted = useRef(false);
+  const mounted = useRef(false);
 
   const token = useCallback(() => tokenRef.current(), []);
   const update = (fn: (h: ChatHistory) => ChatHistory) => {
-    dirtyRef.current = true;
-    setHistory(fn);
+    historyRef.current = fn(historyRef.current);
+    setHistory(historyRef.current);
   };
 
-  // Carrega pastas e conversas do servidor (ficam no disco do host, valem para todos os aparelhos).
+  // Somente a sessão desta conta pode ler e substituir seu histórico no host.
   useEffect(() => {
     let alive = true;
-    void loadHistory(token).then((h) => {
+    void loadHistory(token).then((snapshot) => {
       if (!alive) return;
-      if (h) setHistory(h);
+      if (!snapshot) {
+        setSyncError('load');
+        return;
+      }
+      historyRef.current = snapshot.history;
+      savedRef.current = snapshot.history;
+      revisionRef.current = snapshot.revision;
+      setHistory(snapshot.history);
+      setSyncError(null);
       setLoaded(true);
     });
     return () => {
       alive = false;
     };
+  }, [loadAttempt, token]);
+
+  const flush = useCallback(async () => {
+    if (syncInProgress.current || conflicted.current || revisionRef.current === undefined) return;
+    syncInProgress.current = true;
+    try {
+      while (historyRef.current !== savedRef.current) {
+        const history = historyRef.current;
+        const result = await saveHistory(token, { history, revision: revisionRef.current });
+        if (result.status !== 'saved') {
+          conflicted.current = result.status === 'conflict';
+          if (mounted.current) setSyncError(conflicted.current ? 'conflict' : 'save');
+          return;
+        }
+        revisionRef.current = result.revision;
+        savedRef.current = history;
+        if (mounted.current) setSyncError(null);
+      }
+    } finally {
+      syncInProgress.current = false;
+    }
   }, [token]);
 
-  // Grava 0,7 s depois da última mudança; ao sair da aba, grava na hora o que estiver pendente.
   useEffect(() => {
-    if (!loaded || !dirtyRef.current) return;
-    const t = window.setTimeout(() => {
-      dirtyRef.current = false;
-      void saveHistory(token, history).then((ok) => setSaveFailed(!ok));
-    }, 700);
+    if (!loaded || history === savedRef.current) return;
+    const t = window.setTimeout(() => void flush(), 700);
     return () => window.clearTimeout(t);
-  }, [history, loaded, token]);
-  useEffect(
-    () => () => {
-      if (dirtyRef.current) void saveHistory(token, historyRef.current, true);
-    },
-    [token],
-  );
+  }, [history, loaded, flush]);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      void flush();
+    };
+  }, [flush]);
+
+  const exportDraft = () => {
+    const url = URL.createObjectURL(new Blob([JSON.stringify(historyRef.current, null, 2)], { type: 'application/json' }));
+    const link = Object.assign(document.createElement('a'), { href: url, download: 'historico-laive.json' });
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 0);
+  };
 
   const chat = history.chats.find((c) => c.id === activeId) ?? null;
   const msgs = chat?.messages ?? EMPTY_MSGS;
@@ -326,10 +363,20 @@ export function CopilotView({ getToken }: Props) {
             Histórico
           </button>
           <span className="copilot-title">{chat?.title ?? 'Nova sessão'}</span>
-          {saveFailed && (
-            <span className="copilot-warn" title="O servidor não gravou o histórico. As conversas seguem nesta tela, mas podem se perder ao recarregar.">
-              Histórico não salvo
-            </span>
+          {syncError === 'load' && (
+            <button type="button" className="text-btn copilot-warn" onClick={() => setLoadAttempt((n) => n + 1)}>
+              Falha ao carregar · Tentar novamente
+            </button>
+          )}
+          {syncError === 'save' && (
+            <button type="button" className="text-btn copilot-warn" onClick={() => void flush()}>
+              Histórico não salvo · Tentar novamente
+            </button>
+          )}
+          {syncError === 'conflict' && (
+            <button type="button" className="text-btn copilot-warn" onClick={exportDraft}>
+              Histórico alterado em outra sessão · Baixar rascunho
+            </button>
           )}
         </div>
 

@@ -184,6 +184,9 @@ export interface ConnectionInfo {
   driver_target: string;
   recording: boolean;
   recording_file: string | null;
+  recording_error?: string | null;
+  input_error?: string | null;
+  output_error?: string | null;
   input_device: string;
   output_device: string;
   available_inputs: string[];

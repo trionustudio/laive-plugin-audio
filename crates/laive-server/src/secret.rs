@@ -1,12 +1,20 @@
-//! Protege segredos gravados em disco. No Windows usa DPAPI: só o mesmo usuário, nesta máquina,
-//! consegue ler de volta. Em outros sistemas o valor fica em texto (sem DPAPI equivalente embutido).
+//! Persiste códigos do Bridge usando a proteção de segredos da conta do sistema.
 
 const PREFIX: &str = "dpapi:";
+const KEYCHAIN_PREFIX: &str = "keychain:";
+#[cfg(target_os = "macos")]
+const KEYCHAIN_SERVICE: &str = "com.laive.audio.bridge";
 
+pub fn is_protected(value: &str) -> bool {
+    value.starts_with(PREFIX) || value.starts_with(KEYCHAIN_PREFIX)
+}
+
+#[cfg(windows)]
 fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+#[cfg(windows)]
 fn from_hex(s: &str) -> Option<Vec<u8>> {
     if !s.len().is_multiple_of(2) {
         return None;
@@ -17,7 +25,7 @@ fn from_hex(s: &str) -> Option<Vec<u8>> {
 #[cfg(windows)]
 fn dpapi(data: &[u8], protect: bool) -> Option<Vec<u8>> {
     use windows_sys::Win32::Foundation::LocalFree;
-    use windows_sys::Win32::Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPT_INTEGER_BLOB};
+    use windows_sys::Win32::Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB};
 
     let input = CRYPT_INTEGER_BLOB { cbData: u32::try_from(data.len()).ok()?, pbData: data.as_ptr().cast_mut() };
     let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
@@ -25,9 +33,9 @@ fn dpapi(data: &[u8], protect: bool) -> Option<Vec<u8>> {
     // e liberado com `LocalFree` depois de copiado.
     unsafe {
         let ok = if protect {
-            CryptProtectData(&input, std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(), 0, &mut out)
+            CryptProtectData(&input, std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out)
         } else {
-            CryptUnprotectData(&input, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), std::ptr::null(), 0, &mut out)
+            CryptUnprotectData(&input, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out)
         };
         if ok == 0 || out.pbData.is_null() {
             return None;
@@ -38,40 +46,62 @@ fn dpapi(data: &[u8], protect: bool) -> Option<Vec<u8>> {
     }
 }
 
-/// Texto protegido, pronto para gravar em arquivo.
-pub fn protect(plain: &str) -> String {
+pub fn protect(plain: &str) -> Result<String, String> {
     #[cfg(windows)]
-    if let Some(blob) = dpapi(plain.as_bytes(), true) {
-        return format!("{PREFIX}{}", to_hex(&blob));
+    {
+        dpapi(plain.as_bytes(), true)
+            .map(|blob| format!("{PREFIX}{}", to_hex(&blob)))
+            .ok_or_else(|| "O Windows não conseguiu proteger o código do Bridge com DPAPI.".to_string())
     }
-    plain.to_string()
+    #[cfg(target_os = "macos")]
+    {
+        let account = uuid::Uuid::new_v4().to_string();
+        security_framework::passwords::set_generic_password(KEYCHAIN_SERVICE, &account, plain.as_bytes())
+            .map_err(|error| format!("Não foi possível salvar o código do Bridge no Acesso às Chaves: {error}"))?;
+        Ok(format!("{KEYCHAIN_PREFIX}{account}"))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = plain;
+        Err("Armazenamento seguro do código do Bridge indisponível neste sistema.".to_string())
+    }
 }
 
-/// Devolve o texto original. Valor sem prefixo (arquivo antigo ou sem DPAPI) é aceito como está;
-/// valor protegido que este usuário/máquina não consegue abrir devolve `None`.
+pub fn discard(reference: &str) {
+    #[cfg(target_os = "macos")]
+    if let Some(account) = reference.strip_prefix(KEYCHAIN_PREFIX)
+        && uuid::Uuid::parse_str(account).is_ok() {
+        let _ = security_framework::passwords::delete_generic_password(KEYCHAIN_SERVICE, account);
+    }
+    let _ = reference;
+}
+
+/// Mantém leitura de arquivo legado em texto para migrá-lo depois de abrir os segredos.
 pub fn unprotect(stored: &str) -> Option<String> {
-    let Some(hex) = stored.strip_prefix(PREFIX) else { return Some(stored.to_string()) };
+    if !is_protected(stored) {
+        return Some(stored.to_string());
+    }
     #[cfg(windows)]
-    {
-        String::from_utf8(dpapi(&from_hex(hex)?, false)?).ok()
+    if let Some(hex) = stored.strip_prefix(PREFIX) {
+        return String::from_utf8(dpapi(&from_hex(hex)?, false)?).ok();
     }
-    #[cfg(not(windows))]
-    {
-        let _ = from_hex(hex);
-        None
+    #[cfg(target_os = "macos")]
+    if let Some(account) = stored.strip_prefix(KEYCHAIN_PREFIX) {
+        uuid::Uuid::parse_str(account).ok()?;
+        return String::from_utf8(security_framework::passwords::generic_password(KEYCHAIN_SERVICE, account).ok()?).ok();
     }
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn roundtrip_hides_the_secret_on_disk() {
-        let stored = protect("culto-2024-segredo");
-        if cfg!(windows) {
-            assert!(stored.starts_with(PREFIX) && !stored.contains("segredo"), "{stored}");
-        }
+        let stored = protect("culto-2024-segredo").unwrap();
+        assert!(stored.starts_with(PREFIX) && !stored.contains("segredo"));
         assert_eq!(unprotect(&stored).as_deref(), Some("culto-2024-segredo"));
     }
 

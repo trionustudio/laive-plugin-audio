@@ -4,7 +4,7 @@ Frontend em **React 19 + TypeScript + Vite**, implementado segundo o padrão **L
 
 ## Stack e Dependências (`ui/package.json`)
 - `react` / `react-dom` `^19.0.0`, `typescript` `^5.7.3`, `vite` `^6.1.0`.
-- `@workos-inc/authkit-js` — autenticação WorkOS AuthKit (opcional via `VITE_WORKOS_CLIENT_ID`).
+- `@workos-inc/authkit-js` — autenticação WorkOS AuthKit conforme a configuração de runtime do servidor.
 - `@fontsource-variable/inter` e `@fontsource-variable/jetbrains-mono` — fontes embarcadas offline.
 - `react-markdown` + `remark-gfm` — renderização formatada das respostas do Co-piloto IA.
 

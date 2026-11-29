@@ -1,35 +1,15 @@
-# Módulo `laive-installer` (`crates/laive-installer`), `installer/` e `scripts/`
+# Módulo `laive-installer`
 
-Responsável pelo empacotamento, instalação, registro do driver ASIO, criação de atalhos e desinstalação no Windows x64.
+O comando `cargo run --locked -p laive-installer` executa o empacotador Windows. O crate compila e roda seus testes em um checkout limpo. O empacotamento usa o código da revisão atual e o lockfile npm.
 
----
+## Windows x64
 
-## 1. Instalador Autoextraível (`crates/laive-installer/src/main.rs`)
+`installer/build-installer.ps1` compila o servidor, o Desktop, a DLL ASIO e o painel. O Inno Setup registra a DLL durante a instalação e coloca os arquivos em Program Files. O atalho inicializa o Desktop, que verifica a identidade do servidor local antes de abrir o painel. O instalador remove a regra ampla que versões anteriores criavam. O tráfego do Bridge depende das regras UDP da rede onde será usado.
 
-Binário Rust que embute em tempo de compilação:
-- `dist/stage/payload.zip` (via `include_bytes!`)
-- `installer/setup.ps1` (via `include_str!`)
+## macOS
 
-Ao ser executado (`LaiveAudioDriver-Setup-0.1.0-x64.exe`):
-1. Cria uma pasta temporária `%TEMP%\laive-audio-driver-setup`.
-2. Extrai `payload.zip` e `setup.ps1`.
-3. Executa `powershell.exe -NoProfile -ExecutionPolicy Bypass -File setup.ps1`.
-4. Limpa a pasta temporária ao finalizar.
+`installer/build-macos-pkg.sh` empacota o servidor universal, o launcher, o painel e o driver HAL. A geração para release exige as identidades de assinatura e o acesso de notarização da Apple.
 
----
+## Release
 
-## 2. Scripts de Build e Instalação (`installer/`)
-
-| Arquivo | Função |
-| :--- | :--- |
-| `build-installer.ps1` | Coleta os artefatos de release (`laive-server.exe`, `LaiveAudioASIO.dll`, `laive-desktop.exe`, `launch-laive.ps1`, `uninstall.ps1`, `ui/dist/*`), gera `dist/stage/payload.zip`, compila `laive-installer` e entrega `dist/LaiveAudioDriver-Setup-0.1.0-x64.exe`. |
-| `setup.ps1` | Para eventual processo `laive-server`, instala os arquivos em `%LOCALAPPDATA%\LaiveAudioDriver`, cria pasta `recordings/`, gera `Registrar-Driver-ASIO-Admin.bat`, cria atalhos no Menu Iniciar e Área de Trabalho, registra entrada de desinstalação em `HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\LaiveAudioDriver`, tenta registrar `LaiveAudioASIO.dll` via `regsvr32` (elevado) e inicia o aplicativo. |
-| `launch-laive.ps1` | Script de lançamento usado pelos atalhos do Windows. |
-| `uninstall.ps1` | Remove atalhos, registro de desinstalação e arquivos instalados. |
-| `LaiveAudioDriver.iss` | Script de definição para empacotamento alternativo via Inno Setup. |
-
----
-
-## 3. Scripts Auxiliares (`scripts/`)
-- `install-windows.ps1` — automação de instalação/registro em ambiente de desenvolvimento Windows.
-- `testar.ps1` — rotina de execução rápida de testes e verificação local.
+O workflow de release compila os dois instaladores a partir da mesma revisão. Releases por tag exigem as credenciais de assinatura de cada plataforma. Consulte o [README principal](../../README.md) para as variáveis e os comandos.

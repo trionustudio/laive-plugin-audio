@@ -6,7 +6,7 @@ O sistema é construído como um *workspace* Rust (`edition = "2024"`) integrado
 
 | Módulo / Diretório | Responsabilidade Principal |
 | :--- | :--- |
-| [`crates/laive-core`](modulos/laive-core.md) | Modelo de estado (`MixerState`), contratos WebSocket (`ClientCommand` / `ServerEvent`), Monitor de Áudio por regras e protocolo **Laive Bridge v2** (`codec`, `jitter`, `resample`, `receiver`). |
+| [`crates/laive-core`](modulos/laive-core.md) | Modelo de estado (`MixerState`), contratos WebSocket (`ClientCommand` / `ServerEvent`), Monitor de Áudio por regras e protocolo **Laive Bridge v3** (`codec`, `jitter`, `resample`, `receiver`). |
 | [`crates/laive-dsp`](modulos/laive-dsp.md) | Motor DSP em tempo real (`LiveAudioEngine`): HPF + EQ 3 bandas, compressor, gate, reverb/delay, automações, medição ITU-R BS.1770-4 / EBU R128, limiter lookahead 4x e FFT 2048 pontos. |
 | [`crates/laive-x32`](modulos/laive-x32.md) | Camada de abstração `MixerAdapter` e cliente OSC UDP (porta `10023`) para **Behringer X32**. |
 | [`crates/laive-server`](modulos/laive-server.md) | Host principal: laço de áudio (CPAL/WASAPI + simulação), memória compartilhada, servidor HTTP/WebSocket (`:7320`), Bridge LAN, WorkOS Auth, Co-piloto IA, gravador WAV e persistência em disco. |
@@ -65,7 +65,7 @@ Little-endian, 42 B de cabeçalho + payload cifrado + 16 B de tag (ChaCha20-Poly
 - **Relatório (`Report`, tipo 1):** o destino devolve 1×/s `{recebidos, perdidos, atrasados, latência}`; é o que faz a fonte mostrar "Transmitindo".
 - **Anúncio (`Announce`, tipo 2):** nome do stream (até 48 bytes), total de canais, de fluxos e o tipo (Master, Entradas, Cue), para a lista de seleção.
 - **Inscrição (`Subscribe`, tipo 3):** assinatura periódica do destino; leva a porta de áudio e os outros IPv4 dele (para o caminho redundante automático).
-- **Cifra e autenticação:** a chave deriva do **código da rede** (mínimo 8 caracteres; o botão *Gerar código* cria 16 aleatórios) via **PBKDF2-SHA256** (200.000 iterações). O payload é cifrado e o cabeçalho inteiro é autenticado (AEAD): quem não tem o código não lê o áudio, não vê os streams e não injeta pacotes; mexer em qualquer campo invalida o pacote. O nonce é `sender aleatório (4 B) + contador (8 B)`: nunca se repete. Pacote sem tag válida é descartado antes de qualquer interpretação.
+- **Cifra e autenticação:** a chave deriva do **código da rede** (16 a 128 caracteres para novos pareamentos; o botão *Gerar código* cria 16 caracteres aleatórios) via **PBKDF2-SHA256** (200.000 iterações). O payload é cifrado e o cabeçalho inteiro é autenticado (AEAD): quem não tem o código não lê o áudio, não vê os streams e não injeta pacotes; mexer em qualquer campo invalida o pacote. O nonce é `sender aleatório (4 B) + contador (8 B)`: o contador evita repetição no mesmo emissor enquanto a chave está em uso. Pacote sem tag válida é descartado antes de qualquer interpretação.
 - **Limites da segurança:** o código é compartilhado por toda a rede (sem chave por aparelho) e não há proteção contra repetição de pacote capturado além da janela de sequência. Código fraco continua sujeito a força bruta offline sobre uma captura.
 - **Portas padrão:** **UDP 7321** (áudio) e **UDP 7322** (descoberta).
 

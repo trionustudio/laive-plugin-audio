@@ -4,18 +4,18 @@ mod copilot;
 mod discovery;
 mod net_bridge;
 mod obs_check;
+mod recording;
+mod panel_access;
 mod secret;
 mod shm;
 mod store;
 mod web_monitor;
 
 use std::collections::VecDeque;
-use std::fs::{self, File};
-use std::io::BufWriter;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use axum::{
     extract::{
@@ -27,11 +27,10 @@ use axum::{
     routing::get,
     Json, Router,
 };
-use hound::{SampleFormat as WavFormat, WavSpec, WavWriter};
 use laive_core::{
     model::{
         Alert, BridgeContent, BridgeRole, BridgeState, BridgeStatus, ConnectionInfo, ConsoleStatus, MeterFrame, MixerState, ScenePreset,
-        SubgroupState, MAX_CHANNELS,
+        SubgroupState, MAX_CHANNELS, SAMPLE_RATE_HZ,
     },
     monitor::Monitor,
     protocol::{ClientCommand, ServerEvent},
@@ -40,7 +39,7 @@ use laive_dsp::{gain_to_db, LiveAudioEngine};
 use laive_x32::{AdapterError, X32OscAdapter};
 use serde::Serialize;
 use tokio::sync::{broadcast, RwLock};
-use tower_http::{cors::CorsLayer, services::ServeDir};
+use tower_http::services::ServeDir;
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -55,7 +54,8 @@ struct AudioRuntime {
     output_queue: Arc<Mutex<VecDeque<f32>>>,
     audio_handle: audio_io::AudioDeviceHandle,
     input_channels: Arc<std::sync::atomic::AtomicUsize>,
-    wav_writer: Option<WavWriter<BufWriter<File>>>,
+    remote_queue: Arc<Mutex<VecDeque<f32>>>,
+    virtual_output: bool,
     shm_writer: Option<shm::ShmAudioWriter>,
     /// Master para a thread do Laive Bridge (modo fonte).
     bridge_tx: Option<std::sync::mpsc::SyncSender<Vec<f32>>>,
@@ -74,6 +74,10 @@ struct AppState {
     auth: Option<Arc<auth::Auth>>,
     /// Geração da troca de cena em andamento; uma troca nova cancela o fade da anterior.
     scene_gen: Arc<std::sync::atomic::AtomicU64>,
+    /// Serializa apenas operações que precisam persistir ou reconfigurar recursos.
+    operations: Arc<tokio::sync::Mutex<()>>,
+    recorder: Arc<Mutex<Option<recording::Recording>>>,
+    bridge_config: Arc<Mutex<Option<net_bridge::BridgeConfig>>>,
     /// Laive Bridge ligado (fonte ou destino).
     bridge: Arc<Mutex<Option<net_bridge::BridgeHandle>>>,
     /// Último erro ao ligar a ponte; limpo ao ligar ou parar.
@@ -95,6 +99,8 @@ struct AppState {
 
 #[derive(Serialize)]
 struct HostInfo {
+    app_id: &'static str,
+    panel_api: u8,
     name: String,
     version: String,
     lan_url: String,
@@ -108,10 +114,22 @@ async fn main() {
         .with_env_filter("laive_server=info,laive_x32=info")
         .init();
 
-    let lan_ip = local_ip_address::local_ip()
-        .map(|ip| ip.to_string())
-        .unwrap_or_else(|_| "127.0.0.1".to_string());
-    let lan_url = format!("http://{lan_ip}:{HTTP_PORT}");
+    let public_origin = std::env::var("LAIVE_PUBLIC_ORIGIN").ok().map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let (access, auth) = match auth::Auth::from_env(store::data_dir(), public_origin.is_some())
+        .and_then(|auth| Ok((panel_access::PanelAccess::new(public_origin, auth.is_some())?, auth)))
+    {
+        Ok(config) => config,
+        Err(error) => {
+            warn!("Painel desativado por erro de configuração: {error}");
+            (panel_access::PanelAccess::disabled(), None)
+        }
+    };
+    let lan_url = access.url().to_owned();
+    let addr = SocketAddr::from(([127, 0, 0, 1], HTTP_PORT));
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .expect("Falha ao abrir porta HTTP/WebSocket 7320");
 
     let mut initial_mixer = MixerState::default_church_setup();
     store::apply_user_data(&mut initial_mixer);
@@ -122,25 +140,46 @@ async fn main() {
     }
     match store::load_presets() {
         Some(saved) => initial_mixer.eq_presets = saved,
-        None => store::save_presets(&initial_mixer.eq_presets),
+        None => {
+            if let Err(error) = store::save_presets(&initial_mixer.eq_presets) {
+                warn!("Não foi possível gravar os presets de EQ: {error}");
+            }
+        }
     }
     initial_mixer.connection.available_inputs = audio_io::list_input_devices();
     initial_mixer.connection.available_outputs = audio_io::list_output_devices();
     let machine_settings = store::load_machine_settings();
     initial_mixer.connection.machine_profile = machine_settings.machine_profile;
+    if let Some(name) = machine_settings.input_device {
+        initial_mixer.connection.input_device = name;
+    }
+    if let Some(name) = machine_settings.output_device {
+        initial_mixer.connection.output_device = name;
+    }
+    for (devices, selected) in [
+        (&mut initial_mixer.connection.available_inputs, &initial_mixer.connection.input_device),
+        (&mut initial_mixer.connection.available_outputs, &initial_mixer.connection.output_device),
+    ] {
+        if !devices.contains(selected) {
+            devices.push(selected.clone());
+        }
+    }
     initial_mixer.connection.local_monitor_follow_solo = machine_settings.local_monitor_follow_solo;
     initial_mixer.connection.obs_diagnostics = obs_check::detect(&initial_mixer.connection.available_outputs);
 
     let input_queue = Arc::new(Mutex::new(VecDeque::with_capacity(16_384)));
     let output_queue = Arc::new(Mutex::new(VecDeque::with_capacity(16_384)));
     let input_channels = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let dest_mode = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let audio_handle = audio_io::AudioDeviceHandle::spawn(
+        initial_mixer.connection.input_device.clone(),
         initial_mixer.connection.output_device.clone(),
         input_queue.clone(),
         output_queue.clone(),
         input_channels.clone(),
+        dest_mode.clone(),
     );
-    let sample_rate = audio_handle.sample_rate;
+    let sample_rate = SAMPLE_RATE_HZ;
     initial_mixer.connection.sample_rate_hz = sample_rate;
 
     let shm_writer = shm::ShmAudioWriter::open_or_create(sample_rate);
@@ -151,7 +190,8 @@ async fn main() {
         output_queue,
         audio_handle,
         input_channels,
-        wav_writer: None,
+        remote_queue: Arc::new(Mutex::new(VecDeque::new())),
+        virtual_output: output_carries_program(&initial_mixer.connection.output_device),
         shm_writer,
         bridge_tx: None,
         bridge_content: BridgeContent::Master,
@@ -164,11 +204,14 @@ async fn main() {
         runtime,
         tx,
         lan_url: lan_url.clone(),
-        auth: auth::Auth::from_env(),
+        auth,
         scene_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        operations: Arc::default(),
+        recorder: Arc::default(),
+        bridge_config: Arc::default(),
         bridge: Arc::default(),
         bridge_error: Arc::default(),
-        dest_mode: Arc::default(),
+        dest_mode,
         remote_inputs: Arc::default(),
         alerts: Arc::default(),
         last_meters: Arc::default(),
@@ -180,7 +223,7 @@ async fn main() {
         monitor_hub: web_monitor::WebMonitorHub::new(),
     };
     if state.auth.is_none() {
-        warn!("WORKOS_CLIENT_ID ausente: o painel e o WebSocket estão SEM login.");
+        info!("Sem sessão WorkOS: o painel só admite acesso local se a configuração estiver válida.");
     } else {
         info!("Login WorkOS ativo: o WebSocket exige token válido.");
     }
@@ -195,21 +238,17 @@ async fn main() {
 
     let app = Router::new()
         .route("/api/info", get(get_host_info))
+        .route("/api/auth/config", get(get_auth_config))
         .route("/ws", get(ws_handler))
         .route("/ws/monitor", get(ws_monitor_handler))
         .route("/api/copilot/chat", axum::routing::post(copilot_chat))
         .route("/api/copilot/history", get(copilot_history_get).put(copilot_history_put))
         .fallback_service(ServeDir::new(ui_dist))
-        .layer(CorsLayer::permissive())
+        .layer(axum::middleware::from_fn_with_state(access, panel_access::restrict))
         .with_state(state);
 
-    let addr = SocketAddr::from(([0, 0, 0, 0], HTTP_PORT));
     info!("Laive Áudio Driver Host rodando em http://localhost:{HTTP_PORT}");
-    info!("Acesso Mobile (Android/iOS) e Técnico na rede local: {lan_url}");
-
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .expect("Falha ao abrir porta HTTP/WebSocket 7320");
+    info!("Endereço do painel: {lan_url}");
     axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
         .await
         .expect("Servidor encerrado");
@@ -226,23 +265,39 @@ fn copilot_error(status: StatusCode, msg: &str) -> Response {
 
 /// Acesso ao co-piloto e ao histórico. Com login ligado exige o mesmo token do WebSocket; sem login só
 /// aceita a própria máquina, porque cada pergunta gasta créditos da API e o histórico é do usuário.
-async fn copilot_gate(state: &AppState, peer: SocketAddr, headers: &HeaderMap) -> Result<(), Response> {
+async fn copilot_gate(state: &AppState, peer: SocketAddr, headers: &HeaderMap) -> Result<Option<String>, Response> {
     match &state.auth {
         Some(auth) => {
             let token = headers
                 .get(AUTHORIZATION)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.strip_prefix("Bearer "));
-            if matches!(token, Some(t) if auth.verify(t).await) {
-                Ok(())
-            } else {
-                Err(copilot_error(StatusCode::UNAUTHORIZED, "unauthorized"))
+            if let Some(token) = token
+                && let Some(session) = auth.verify(token).await
+            {
+                return Ok(Some(session.user_id));
             }
+            Err(copilot_error(StatusCode::UNAUTHORIZED, "unauthorized"))
         }
         None if !peer.ip().is_loopback() => {
             Err(copilot_error(StatusCode::FORBIDDEN, "Sem login ligado, a IA só aceita acesso da própria máquina."))
         }
-        None => Ok(()),
+        None => Ok(None),
+    }
+}
+
+fn chat_history_error(error: store::ChatHistoryError) -> Response {
+    match error {
+        store::ChatHistoryError::Conflict => {
+            copilot_error(StatusCode::CONFLICT, "O histórico foi atualizado em outra sessão.")
+        }
+        store::ChatHistoryError::Limit => {
+            copilot_error(StatusCode::BAD_REQUEST, "Limite de pastas ou conversas excedido.")
+        }
+        store::ChatHistoryError::Storage(error) => {
+            warn!("Falha de armazenamento no histórico do co-piloto: {error}");
+            copilot_error(StatusCode::INTERNAL_SERVER_ERROR, "Falha ao acessar o histórico.")
+        }
     }
 }
 
@@ -251,11 +306,13 @@ async fn copilot_history_get(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(r) = copilot_gate(&state, peer, &headers).await {
-        return r;
-    }
-    match tokio::task::spawn_blocking(store::load_chat_history).await {
-        Ok(h) => Json(h).into_response(),
+    let user_id = match copilot_gate(&state, peer, &headers).await {
+        Ok(user_id) => user_id,
+        Err(response) => return response,
+    };
+    match tokio::task::spawn_blocking(move || store::load_chat_history(user_id.as_deref())).await {
+        Ok(Ok(history)) => ([(axum::http::header::CACHE_CONTROL, "no-store")], Json(history)).into_response(),
+        Ok(Err(error)) => chat_history_error(error),
         Err(_) => copilot_error(StatusCode::INTERNAL_SERVER_ERROR, "Falha ao ler o histórico."),
     }
 }
@@ -264,14 +321,15 @@ async fn copilot_history_put(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-    Json(history): Json<store::ChatHistory>,
+    Json(history): Json<store::VersionedChatHistory>,
 ) -> Response {
-    if let Err(r) = copilot_gate(&state, peer, &headers).await {
-        return r;
-    }
-    match tokio::task::spawn_blocking(move || store::save_chat_history(&history)).await {
-        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
-        Ok(Err(msg)) => copilot_error(StatusCode::BAD_REQUEST, &msg),
+    let user_id = match copilot_gate(&state, peer, &headers).await {
+        Ok(user_id) => user_id,
+        Err(response) => return response,
+    };
+    match tokio::task::spawn_blocking(move || store::save_chat_history(user_id.as_deref(), history)).await {
+        Ok(Ok(revision)) => Json(serde_json::json!({ "revision": revision })).into_response(),
+        Ok(Err(error)) => chat_history_error(error),
         Err(_) => copilot_error(StatusCode::INTERNAL_SERVER_ERROR, "Falha ao gravar o histórico."),
     }
 }
@@ -328,6 +386,8 @@ fn resolve_ui_dist() -> PathBuf {
 
 async fn get_host_info(State(state): State<AppState>) -> Json<HostInfo> {
     Json(HostInfo {
+        app_id: "com.laive.audio",
+        panel_api: 2,
         name: "Laive Áudio Driver".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         lan_url: state.lan_url,
@@ -336,34 +396,35 @@ async fn get_host_info(State(state): State<AppState>) -> Json<HostInfo> {
     })
 }
 
+async fn get_auth_config(State(state): State<AppState>) -> impl IntoResponse {
+    let auth = state.auth.as_deref();
+    (
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({
+            "clientId": auth.map(auth::Auth::client_id),
+            "apiHostname": auth.map(auth::Auth::api_hostname),
+        })),
+    )
+}
+
 async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+    ws.max_message_size(2 * 1024 * 1024)
+        .max_frame_size(2 * 1024 * 1024)
+        .on_upgrade(move |socket| handle_socket(socket, state))
 }
 
 async fn ws_monitor_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| web_monitor::handle_monitor_socket(socket, state.monitor_hub, state.auth))
+    ws.max_message_size(20 * 1024)
+        .max_frame_size(20 * 1024)
+        .on_upgrade(move |socket| web_monitor::handle_monitor_socket(socket, state.monitor_hub, state.auth))
 }
 
 async fn handle_socket(mut socket: WebSocket, state: AppState) {
-    // Com login ligado, a primeira mensagem precisa ser {"type":"auth","token":"..."}.
-    if let Some(auth) = &state.auth {
-        let first = tokio::time::timeout(Duration::from_secs(5), socket.recv()).await;
-        let token = match first {
-            Ok(Some(Ok(Message::Text(text)))) => serde_json::from_str::<serde_json::Value>(&text)
-                .ok()
-                .filter(|v| v["type"] == "auth")
-                .and_then(|v| v["token"].as_str().map(str::to_string)),
-            _ => None,
-        };
-        if !matches!(&token, Some(t) if auth.verify(t).await) {
-            let denied = serde_json::to_string(&ServerEvent::Error {
-                message: "unauthorized".to_string(),
-            })
-            .unwrap_or_default();
-            let _ = socket.send(Message::Text(denied.into())).await;
-            return;
-        }
-    }
+    let mut session = match auth::begin_session(&mut socket, state.auth.as_deref()).await {
+        Ok(session) => session,
+        Err(()) => return,
+    };
+    let mut rx = state.tx.subscribe();
 
     let initial = {
         let guard = state.mixer.read().await;
@@ -381,28 +442,40 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
             let _ = socket.send(Message::Text(json.into())).await;
         }
 
-    let mut rx = state.tx.subscribe();
-
     loop {
         tokio::select! {
-            Ok(msg) = rx.recv() => {
-                if socket.send(Message::Text(msg.into())).await.is_err() {
-                    break;
-                }
+            biased;
+            _ = auth::wait_for_expiry(session.as_ref()) => {
+                let Some(auth) = &state.auth else { break; };
+                let Some(renewed) = auth::renew_session(&mut socket, auth, session.as_ref()).await else { break; };
+                session = Some(renewed);
             }
             incoming = socket.recv() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
-                        if text.contains("\"type\":\"auth\"") {
-                            continue;
-                        }
                         match serde_json::from_str::<ClientCommand>(&text) {
                             Ok(cmd) => apply_command(&state, cmd).await,
                             Err(err) => warn!("Comando WebSocket inválido: {err}"),
                         }
                     }
-                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                     _ => {}
+                }
+            }
+            message = rx.recv() => {
+                let msg = match message {
+                    Ok(msg) => msg,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let state = state.mixer.read().await.clone();
+                        match serde_json::to_string(&ServerEvent::FullState { state }) {
+                            Ok(snapshot) => snapshot,
+                            Err(_) => break,
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                };
+                if socket.send(Message::Text(msg.into())).await.is_err() {
+                    break;
                 }
             }
         }
@@ -429,94 +502,89 @@ async fn apply_command(state: &AppState, cmd: ClientCommand) {
             | ClientCommand::DeleteScene { .. }
             | ClientCommand::MoveScene { .. }
     );
+    let save_eq = matches!(cmd,
+        ClientCommand::SaveEqPreset { .. } | ClientCommand::UpdateEqPreset { .. }
+            | ClientCommand::RenameEqPreset { .. } | ClientCommand::DeleteEqPreset { .. });
+    let needs_operation = persist || save_eq || matches!(cmd,
+        ClientCommand::SetAudioDevices { .. }
+            | ClientCommand::SetMachineProfile { .. }
+            | ClientCommand::SetLocalMonitorFollowSolo { .. }
+            | ClientCommand::ToggleRecording
+            | ClientCommand::StartBridge { .. }
+            | ClientCommand::StopBridge
+            | ClientCommand::SetSubscription { .. }
+            | ClientCommand::ConnectConsole { .. }
+    );
+    let _operation = if needs_operation { Some(state.operations.lock().await) } else { None };
+    let mut persistence_error = None;
+    let save_machine = matches!(cmd, ClientCommand::SetAudioDevices { .. }
+        | ClientCommand::SetMachineProfile { .. } | ClientCommand::SetLocalMonitorFollowSolo { .. });
     match cmd {
         ClientCommand::ResetIntegratedLoudness => {
             state.engine.write().await.reset_integrated();
             return;
         }
-        ClientCommand::SetAudioDevices {
-            input_device,
-            output_device,
-        } => {
-            if let Ok(rt) = state.runtime.lock() {
-                rt.audio_handle
-                    .switch_devices(input_device.clone(), output_device.clone());
+        ClientCommand::SetAudioDevices { input_device, output_device } => {
+            let change_input = state.mixer.read().await.connection.input_device != input_device;
+            let queued = state.runtime.lock().is_ok_and(|mut runtime| {
+                if change_input {
+                    runtime.input_channels.store(0, std::sync::atomic::Ordering::Release);
+                }
+                runtime.virtual_output = output_carries_program(&output_device);
+                runtime.audio_handle.switch_devices(input_device.clone(), output_device.clone())
+            });
+            if queued {
+                let mut m = state.mixer.write().await;
+                if m.connection.input_device != input_device {
+                    m.connection.input_channels = 0;
+                    m.connection.input_error = audio_io::is_physical_input(&input_device)
+                        .then(|| "Conectando à entrada selecionada…".to_string());
+                }
+                if m.connection.output_device != output_device {
+                    m.connection.output_error = Some("Conectando à saída selecionada…".to_string());
+                }
+                m.connection.input_device = input_device;
+                m.connection.output_device = output_device;
+                refresh_audio_devices(&mut m.connection);
+            } else {
+                persistence_error = Some("O serviço de dispositivos de áudio está indisponível.".to_string());
             }
-
-            let mut m = state.mixer.write().await;
-            m.connection.input_device = input_device;
-            m.connection.output_device = output_device;
-            m.connection.available_inputs = audio_io::list_input_devices();
-            m.connection.available_outputs = audio_io::list_output_devices();
-            m.connection.obs_diagnostics = obs_check::detect(&m.connection.available_outputs);
         }
         ClientCommand::SetMachineProfile { profile } => {
-            let settings = {
-                let mut m = state.mixer.write().await;
-                m.connection.machine_profile = Some(profile);
-                store::MachineSettings {
-                    machine_profile: m.connection.machine_profile,
-                    local_monitor_follow_solo: m.connection.local_monitor_follow_solo,
-                }
-            };
-            store::save_machine_settings(&settings);
+            state.mixer.write().await.connection.machine_profile = Some(profile);
         }
         ClientCommand::SetLocalMonitorFollowSolo { enabled } => {
-            let settings = {
-                let mut m = state.mixer.write().await;
-                m.connection.local_monitor_follow_solo = enabled;
-                store::MachineSettings {
-                    machine_profile: m.connection.machine_profile,
-                    local_monitor_follow_solo: m.connection.local_monitor_follow_solo,
-                }
-            };
-            store::save_machine_settings(&settings);
+            state.mixer.write().await.connection.local_monitor_follow_solo = enabled;
         }
         ClientCommand::RefreshDiagnostics => {
             let mut m = state.mixer.write().await;
-            m.connection.available_inputs = audio_io::list_input_devices();
-            m.connection.available_outputs = audio_io::list_output_devices();
-            m.connection.obs_diagnostics = obs_check::detect(&m.connection.available_outputs);
+            refresh_audio_devices(&mut m.connection);
         }
         ClientCommand::ToggleRecording => {
-            let mut m = state.mixer.write().await;
-            if m.connection.recording {
-                if let Ok(mut rt) = state.runtime.lock()
-                    && let Some(writer) = rt.wav_writer.take() {
-                        let _ = writer.finalize();
-                    }
-                m.connection.recording = false;
-                m.connection.recording_file = None;
-                info!("Gravação WAV finalizada.");
+            let current = state.recorder.lock().ok().and_then(|mut slot| slot.take());
+            let (path, error) = if let Some(recording) = current {
+                let result = tokio::task::spawn_blocking(move || recording.finish()).await;
+                (None, result.unwrap_or_else(|e| Err(e.to_string())).err())
             } else {
-                let rec_dir = std::env::current_exe()
-                    .ok()
-                    .and_then(|p| p.parent().map(|d| d.join("recordings")))
-                    .unwrap_or_else(|| PathBuf::from("recordings"));
-                let _ = fs::create_dir_all(&rec_dir);
-                let ts = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let file_path = rec_dir.join(format!("laive-live-{ts}.wav"));
-                let spec = WavSpec {
-                    channels: 2,
-                    sample_rate: m.connection.sample_rate_hz,
-                    bits_per_sample: 16,
-                    sample_format: WavFormat::Int,
-                };
-                match WavWriter::create(&file_path, spec) {
-                    Ok(writer) => {
-                        if let Ok(mut rt) = state.runtime.lock() {
-                            rt.wav_writer = Some(writer);
+                let result = tokio::task::spawn_blocking(recording::Recording::start).await;
+                match result.unwrap_or_else(|e| Err(e.to_string())) {
+                    Ok(recording) => {
+                        let path = recording.path();
+                        match state.recorder.lock() {
+                            Ok(mut slot) => {
+                                *slot = Some(recording);
+                                (Some(path), None)
+                            }
+                            Err(_) => (None, Some("Gravador indisponível.".to_string())),
                         }
-                        m.connection.recording = true;
-                        m.connection.recording_file = Some(file_path.display().to_string());
-                        info!("Gravando Master ST em {}", file_path.display());
                     }
-                    Err(e) => warn!("Falha ao iniciar gravação WAV: {e}"),
+                    Err(error) => (None, Some(error)),
                 }
-            }
+            };
+            let mut m = state.mixer.write().await;
+            m.connection.recording = path.is_some();
+            m.connection.recording_file = path;
+            m.connection.recording_error = error;
         }
         ClientCommand::SetEngineLatency { low_latency } => {
             state.mixer.write().await.connection.engine_block_ms = if low_latency { 5 } else { 20 };
@@ -530,10 +598,20 @@ async fn apply_command(state: &AppState, cmd: ClientCommand) {
             config.peer_ip_b = peer_ip_b.trim().to_string();
             // O stream assinado antes continua valendo (o destino reassina pelo nome).
             config.subscription = store::load_bridge().and_then(|f| f.config.subscription);
-            if start_bridge(state, config.clone()).await {
-                store::save_bridge(&store::BridgeFile { enabled: true, config });
+            if let Err(error) = config.validate_new_code() {
+                report_command_error(state, error);
+                return;
             }
+            let started = start_bridge(state, config.clone()).await;
+            let save_error = if started {
+                store::save_bridge(&store::BridgeFile { enabled: true, config }).err()
+            } else {
+                None
+            };
             publish_bridge_status(state).await;
+            if let Some(error) = save_error {
+                report_command_error(state, format!("A ponte está ativa, mas a configuração não foi gravada: {error}"));
+            }
             return;
         }
         ClientCommand::SetSubscription { name } => {
@@ -541,21 +619,28 @@ async fn apply_command(state: &AppState, cmd: ClientCommand) {
             if let Some(handle) = state.bridge.lock().ok().as_deref().and_then(Option::as_ref) {
                 handle.set_subscription(name.clone());
             }
-            if let Some(mut saved) = store::load_bridge() {
+            if let Ok(mut current) = state.bridge_config.lock()
+                && let Some(config) = current.as_mut() {
+                    config.subscription = name.clone();
+                }
+            let save_error = store::load_bridge().and_then(|mut saved| {
                 saved.config.subscription = name;
-                store::save_bridge(&saved);
-            }
+                store::save_bridge(&saved).err()
+            });
             publish_bridge_status(state).await;
+            if let Some(error) = save_error {
+                report_command_error(state, format!("Não foi possível gravar a assinatura do Bridge: {error}"));
+            }
             return;
         }
         ClientCommand::StopBridge => {
             let st = state.clone();
             let _ = tokio::task::spawn_blocking(move || stop_bridge_sync(&st)).await;
-            if let Some(mut saved) = store::load_bridge() {
-                saved.enabled = false;
-                store::save_bridge(&saved);
-            }
+            let save_error = store::disable_bridge().err();
             publish_bridge_status(state).await;
+            if let Some(error) = save_error {
+                report_command_error(state, format!("Não foi possível gravar a parada do Bridge: {error}"));
+            }
             return;
         }
         ClientCommand::ConnectConsole {
@@ -575,10 +660,8 @@ async fn apply_command(state: &AppState, cmd: ClientCommand) {
             if state.bridge.lock().is_ok_and(|b| b.is_some()) {
                 let st = state.clone();
                 let _ = tokio::task::spawn_blocking(move || stop_bridge_sync(&st)).await;
-                if let Some(mut saved) = store::load_bridge() {
-                    saved.enabled = false;
-                    store::save_bridge(&saved);
-                }
+                persistence_error = store::disable_bridge().err()
+                    .map(|error| format!("Não foi possível gravar a parada do Bridge: {error}"));
                 publish_bridge_status(state).await;
             }
             {
@@ -750,7 +833,7 @@ async fn apply_command(state: &AppState, cmd: ClientCommand) {
                             mid_db: mid_db.clamp(-12.0, 12.0),
                             high_db: high_db.clamp(-12.0, 12.0),
                         });
-                        store::save_presets(&m.eq_presets);
+
                     }
                 }
                 ClientCommand::UpdateEqPreset { id, hpf_hz, low_db, mid_db, high_db } => {
@@ -759,7 +842,7 @@ async fn apply_command(state: &AppState, cmd: ClientCommand) {
                         p.low_db = low_db.clamp(-12.0, 12.0);
                         p.mid_db = mid_db.clamp(-12.0, 12.0);
                         p.high_db = high_db.clamp(-12.0, 12.0);
-                        store::save_presets(&m.eq_presets);
+
                     }
                 }
                 ClientCommand::RenameEqPreset { id, name } => {
@@ -767,7 +850,7 @@ async fn apply_command(state: &AppState, cmd: ClientCommand) {
                     if let Some(p) = m.eq_presets.iter_mut().find(|p| p.id == id)
                         && !name.is_empty() {
                             p.name = name.chars().take(40).collect();
-                            store::save_presets(&m.eq_presets);
+
                         }
                 }
                 ClientCommand::DeleteEqPreset { id } => {
@@ -776,7 +859,7 @@ async fn apply_command(state: &AppState, cmd: ClientCommand) {
                     for ch in m.channels.iter_mut().filter(|c| c.eq.user_preset == id) {
                         ch.eq.user_preset = String::new();
                     }
-                    store::save_presets(&m.eq_presets);
+
                 }
                 ClientCommand::FocusChannel { index } => {
                     if (1..=MAX_CHANNELS).contains(&index) {
@@ -962,12 +1045,63 @@ async fn apply_command(state: &AppState, cmd: ClientCommand) {
         m.scene_dirty = m.compute_scene_dirty();
         m.clone()
     };
-    if persist {
-        store::save_user_data(&snapshot);
+    if persist || save_eq || save_machine {
+        let persisted = snapshot.clone();
+        let save = tokio::task::spawn_blocking(move || {
+            if persist {
+                store::save_user_data(&persisted)
+                    .map_err(|error| format!("Não foi possível gravar o mix: {error}"))?;
+            }
+            if save_eq {
+                store::save_presets(&persisted.eq_presets)
+                    .map_err(|error| format!("Não foi possível gravar os presets de EQ: {error}"))?;
+            }
+            if save_machine {
+                let connection = persisted.connection;
+                store::save_machine_settings(&store::MachineSettings {
+                    machine_profile: connection.machine_profile,
+                    local_monitor_follow_solo: connection.local_monitor_follow_solo,
+                    input_device: Some(connection.input_device),
+                    output_device: Some(connection.output_device),
+                }).map_err(|error| format!("Não foi possível gravar as preferências: {error}"))?;
+            }
+            Ok::<(), String>(())
+        }).await;
+        if let Err(error) = save.unwrap_or_else(|error| Err(error.to_string())) {
+            persistence_error = Some(error);
+        }
     }
     if let Ok(json) = serde_json::to_string(&ServerEvent::FullState { state: snapshot }) {
         let _ = state.tx.send(json);
     }
+    if let Some(error) = persistence_error {
+        report_command_error(state, error);
+    }
+}
+
+fn report_command_error(state: &AppState, message: String) {
+    warn!("{message}");
+    if let Ok(json) = serde_json::to_string(&ServerEvent::Error { message }) {
+        let _ = state.tx.send(json);
+    }
+}
+
+fn refresh_audio_devices(connection: &mut ConnectionInfo) {
+    connection.available_inputs = audio_io::list_input_devices();
+    connection.available_outputs = audio_io::list_output_devices();
+    connection.obs_diagnostics = obs_check::detect(&connection.available_outputs);
+    for (devices, selected) in [
+        (&mut connection.available_inputs, &connection.input_device),
+        (&mut connection.available_outputs, &connection.output_device),
+    ] {
+        if !devices.contains(selected) {
+            devices.push(selected.clone());
+        }
+    }
+}
+
+fn output_carries_program(name: &str) -> bool {
+    name == audio_io::DEFAULT_OUTPUT_NAME || obs_check::find_virtual_cable(&[name.to_string()]).is_some()
 }
 
 async fn broadcast_full_state(state: &AppState) {
@@ -1092,39 +1226,69 @@ async fn start_bridge(state: &AppState, config: net_bridge::BridgeConfig) -> boo
         Err(message) => {
             warn!("Laive Bridge não iniciou: {message}");
             if let Ok(mut e) = state.bridge_error.lock() {
-                *e = message;
+                *e = message.clone();
             }
+            report_command_error(state, message);
             false
         }
     }
 }
 
 fn start_bridge_sync(state: &AppState, config: &net_bridge::BridgeConfig) -> Result<(), String> {
+    config.validate()?;
+    let previous = state.bridge_config.lock().map_err(|_| "Estado do bridge indisponível.")?.clone();
+    let same_bound_port = previous.as_ref().is_some_and(|old|
+        old.role == BridgeRole::Destination && old.port == config.port);
+    if config.role == BridgeRole::Destination && !same_bound_port {
+        net_bridge::verify_destination_port(config.port)?;
+    }
     stop_bridge_sync(state);
+    if let Err(error) = install_bridge(state, config) {
+        if let Some(previous) = previous
+            && let Err(restore_error) = install_bridge(state, &previous) {
+                return Err(format!("{error} A ponte anterior também não voltou: {restore_error}"));
+            }
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn install_bridge(state: &AppState, config: &net_bridge::BridgeConfig) -> Result<(), String> {
     let mut rt = state.runtime.lock().map_err(|_| "Estado de áudio indisponível.".to_string())?;
+    let hub = state.monitor_hub.clone();
+    let recorder = state.recorder.clone();
+    let sequence = std::sync::atomic::AtomicU16::new(0);
+    let content = config.content;
+    let tap: net_bridge::DestinationTap = Arc::new(move |pcm| {
+        if hub.has_listeners() {
+            let mut left = Vec::with_capacity(pcm.len() / 2);
+            let mut right = Vec::with_capacity(pcm.len() / 2);
+            for frame in pcm.chunks_exact(2) {
+                left.push(frame[0]);
+                right.push(frame[1]);
+            }
+            let seq = sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            hub.publish(SAMPLE_RATE_HZ, seq, content == BridgeContent::Cue, &left, &right, &left, &right);
+        }
+        send_recording(&recorder, || pcm.to_vec());
+    });
     let handle = match config.role {
         BridgeRole::Source => {
-            let (handle, tx) = net_bridge::start_source(config, rt.audio_handle.sample_rate)?;
+            let (handle, tx) = net_bridge::start_source(config, SAMPLE_RATE_HZ)?;
             rt.bridge_tx = Some(tx);
             rt.bridge_content = config.content;
             handle
         }
         BridgeRole::Destination if config.content == BridgeContent::Cue => {
-            net_bridge::start_destination_cue(config, rt.output_queue.clone())?
+            net_bridge::start_destination_cue(config, rt.output_queue.clone(), tap)?
         }
         BridgeRole::Destination if config.content == BridgeContent::Inputs => {
-            let handle = net_bridge::start_destination_inputs(config, rt.input_queue.clone())?;
-            // A placa local não pode misturar sinal com o que vem da rede.
-            let output = state.mixer.blocking_read().connection.output_device.clone();
-            rt.audio_handle.switch_devices(audio_io::SIM_INPUT_NAME.to_string(), output);
-            state.remote_inputs.store(true, std::sync::atomic::Ordering::Relaxed);
-            handle
+            net_bridge::start_destination_inputs(config, rt.remote_queue.clone())?
         }
         BridgeRole::Destination => {
-            let writer = rt.shm_writer.take().ok_or_else(|| {
-                "O destino precisa do Windows com o driver ASIO (memória compartilhada) disponível.".to_string()
-            })?;
-            match net_bridge::start_destination(config, writer) {
+            let writer = rt.shm_writer.take().ok_or_else(||
+                "A saída virtual não está disponível neste host.".to_string())?;
+            match net_bridge::start_destination(config, writer, tap) {
                 Ok(handle) => handle,
                 Err((message, writer)) => {
                     rt.shm_writer = writer;
@@ -1133,46 +1297,49 @@ fn start_bridge_sync(state: &AppState, config: &net_bridge::BridgeConfig) -> Res
             }
         }
     };
+    use std::sync::atomic::Ordering::Release;
+    state.dest_mode.store(config.role == BridgeRole::Destination && config.content != BridgeContent::Inputs, Release);
+    state.remote_inputs.store(config.role == BridgeRole::Destination && config.content == BridgeContent::Inputs, Release);
     drop(rt);
-    state
-        .dest_mode
-        .store(
-            config.role == BridgeRole::Destination && config.content != BridgeContent::Inputs,
-            std::sync::atomic::Ordering::Relaxed,
-        );
+    *state.bridge_config.lock().map_err(|_| "Estado do bridge indisponível.")? = Some(config.clone());
+    *state.bridge.lock().map_err(|_| "Estado do bridge indisponível.")? = Some(handle);
     info!("Laive Bridge ligado como {:?}.", config.role);
-    *state.bridge.lock().map_err(|_| "Estado do bridge indisponível.".to_string())? = Some(handle);
     Ok(())
 }
 
-/// Para a ponte, devolve a memória compartilhada ao laço local e limpa o erro anterior.
 fn stop_bridge_sync(state: &AppState) {
     let handle = state.bridge.lock().ok().and_then(|mut slot| slot.take());
-    state.dest_mode.store(false, std::sync::atomic::Ordering::Relaxed);
+    // Espera a thread sair antes de reativar o DSP local e limpar suas filas.
+    let writer = handle.and_then(net_bridge::BridgeHandle::stop);
     if let Ok(mut rt) = state.runtime.lock() {
         rt.bridge_tx = None;
         rt.bridge_content = BridgeContent::Master;
-    }
-    if state.remote_inputs.swap(false, std::sync::atomic::Ordering::Relaxed) {
-        // Devolve a entrada da placa escolhida pelo usuário.
-        let (input, output) = {
-            let m = state.mixer.blocking_read();
-            (m.connection.input_device.clone(), m.connection.output_device.clone())
-        };
-        if let Ok(rt) = state.runtime.lock() {
-            rt.audio_handle.switch_devices(input, output);
-        }
-    }
-    if let Some(handle) = handle {
-        let writer = handle.stop();
-        if let (Some(writer), Ok(mut rt)) = (writer, state.runtime.lock()) {
+        if let Some(writer) = writer {
             rt.shm_writer = Some(writer);
         }
-        info!("Laive Bridge parado.");
+        if let Ok(mut q) = rt.remote_queue.lock() {
+            q.clear();
+        }
+        if state.dest_mode.load(std::sync::atomic::Ordering::Acquire)
+            && let Ok(mut q) = rt.output_queue.lock() {
+                q.clear();
+            }
+    }
+    state.dest_mode.store(false, std::sync::atomic::Ordering::Release);
+    state.remote_inputs.store(false, std::sync::atomic::Ordering::Release);
+    if let Ok(mut config) = state.bridge_config.lock() {
+        *config = None;
     }
     if let Ok(mut e) = state.bridge_error.lock() {
         e.clear();
     }
+}
+
+fn send_recording(recorder: &Mutex<Option<recording::Recording>>, pcm: impl FnOnce() -> Vec<f32>) {
+    if let Ok(slot) = recorder.lock()
+        && let Some(recording) = slot.as_ref() {
+            recording.push(pcm());
+        }
 }
 
 /// Religa a ponte sozinha se ela estava ligada quando o servidor foi fechado.
@@ -1185,6 +1352,7 @@ async fn resume_bridge(state: &AppState) {
 
 fn bridge_snapshot(state: &AppState) -> BridgeStatus {
     let guard = state.bridge.lock().unwrap_or_else(|e| e.into_inner());
+    let error = state.bridge_error.lock().map(|e| e.clone()).unwrap_or_default();
     match guard.as_ref() {
         Some(h) if h.is_finished() => BridgeStatus {
             role: Some(h.role),
@@ -1192,9 +1360,14 @@ fn bridge_snapshot(state: &AppState) -> BridgeStatus {
             error: "A ponte parou inesperadamente.".to_string(),
             ..Default::default()
         },
-        Some(h) => h.snapshot(),
+        Some(h) => {
+            let mut snapshot = h.snapshot();
+            if !error.is_empty() {
+                snapshot.error = error;
+            }
+            snapshot
+        },
         None => {
-            let error = state.bridge_error.lock().map(|e| e.clone()).unwrap_or_default();
             if error.is_empty() {
                 BridgeStatus::default()
             } else {
@@ -1255,12 +1428,44 @@ fn spawn_bridge_watcher(state: AppState) {
         loop {
             tick.tick().await;
             publish_bridge_status(&state).await;
-            // Quantos canais a placa de entrada entrega: a interface avisa se for menos que os 32 da mesa.
-            let channels = state.runtime.lock().map_or(0, |rt| rt.input_channels.load(std::sync::atomic::Ordering::Acquire) as u32);
+            use std::sync::atomic::Ordering::Acquire;
+            let remote = state.remote_inputs.load(Acquire);
+            let (channels, output_ready) = state.runtime.lock().map_or((0, false), |rt| {
+                let count = if remote { MAX_CHANNELS } else { rt.input_channels.load(Acquire) };
+                (count as u32, rt.audio_handle.output_active.load(Acquire))
+            });
+            let recording_error = state.recorder.lock().ok()
+                .and_then(|slot| slot.as_ref().and_then(recording::Recording::error));
+            let _operation = if recording_error.is_some() { Some(state.operations.lock().await) } else { None };
+            let failed_recording = _operation.as_ref().and_then(|_| {
+                state.recorder.lock().ok().and_then(|mut slot| {
+                    let error = slot.as_ref()?.error()?;
+                    slot.take().map(|recording| (recording, error))
+                })
+            });
             let changed = {
                 let mut m = state.mixer.write().await;
-                let changed = m.connection.input_channels != channels;
-                m.connection.input_channels = channels;
+                let connection = &mut m.connection;
+                let input_error = (channels == 0 && audio_io::is_physical_input(&connection.input_device))
+                    .then(|| "Entrada indisponível. Aguardando reconexão.".to_string());
+                let output_error = (!output_ready)
+                    .then(|| "Saída local indisponível. Aguardando reconexão.".to_string());
+                let changed = connection.input_channels != channels || connection.input_error != input_error
+                    || connection.output_error != output_error || failed_recording.is_some();
+                connection.input_channels = channels;
+                connection.input_error = input_error;
+                connection.output_error = output_error;
+                if let Some((recording, error)) = failed_recording {
+                    connection.recording = false;
+                    connection.recording_file = None;
+                    connection.recording_error = Some(error);
+                    tokio::task::spawn_blocking(move || {
+                        if let Err(error) = recording.finish() { warn!("{error}"); }
+                    });
+                }
+                if changed {
+                    refresh_audio_devices(connection);
+                }
                 changed
             };
             if changed {
@@ -1283,7 +1488,8 @@ fn spawn_audio_loop(state: AppState, sample_rate: u32) {
         let mut meter_every = 2u32; // medidores a cada ~40 ms
         let mut interval = tokio::time::interval(Duration::from_millis(20));
         let mut phase = 0.0_f32;
-        let mut tone_phase = 0.0_f32;
+        let mut capture = audio_io::CaptureReader::new();
+        let mut capture_device = String::new();
         let mut ui_tick = 0u32;
         let mut monitor_seq = 0u16;
         let mut monitor = Monitor::new();
@@ -1293,7 +1499,7 @@ fn spawn_audio_loop(state: AppState, sample_rate: u32) {
             interval.tick().await;
 
             // Destino do Laive Bridge: o áudio vem da rede direto para o driver; aqui só os medidores.
-            if state.dest_mode.load(std::sync::atomic::Ordering::Relaxed) {
+            if state.dest_mode.load(std::sync::atomic::Ordering::Acquire) {
                 ui_tick += 1;
                 if ui_tick.is_multiple_of(meter_every) {
                     let [l, r] = state
@@ -1321,32 +1527,28 @@ fn spawn_audio_loop(state: AppState, sample_rate: u32) {
             phase += 0.12 * block_ms as f32 / 20.0;
             let mut inputs = vec![vec![0.0_f32; frames]; MAX_CHANNELS];
 
-            let using_real_input = {
-                if let Ok(rt) = state.runtime.lock() {
-                    let active_ch = if state.remote_inputs.load(std::sync::atomic::Ordering::Relaxed) {
-                        MAX_CHANNELS
-                    } else {
-                        rt.input_channels.load(std::sync::atomic::Ordering::Acquire)
-                    };
-                    if active_ch > 0 {
-                        if let Ok(mut q) = rt.input_queue.lock() {
-                            let ch_count = active_ch.min(MAX_CHANNELS);
-                            for f in 0..frames {
-                                for c in 0..ch_count {
-                                    inputs[c][f] = q.pop_front().unwrap_or(0.0);
-                                }
-                            }
-                        }
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
+            let remote = state.remote_inputs.load(std::sync::atomic::Ordering::Acquire);
+            let (queue, channels) = match state.runtime.lock() {
+                Ok(rt) if remote => (rt.remote_queue.clone(), MAX_CHANNELS),
+                Ok(rt) => (rt.input_queue.clone(), rt.input_channels.load(std::sync::atomic::Ordering::Acquire)),
+                Err(_) => continue,
             };
-
-            if !using_real_input {
+            if remote {
+                if let Ok(mut q) = queue.lock() {
+                    for f in 0..frames.min(q.len() / channels) {
+                        for channel in &mut inputs {
+                            channel[f] = q.pop_front().unwrap_or_default();
+                        }
+                    }
+                }
+            } else {
+                if capture_device != mixer_snapshot.connection.input_device {
+                    capture_device.clone_from(&mixer_snapshot.connection.input_device);
+                    capture = audio_io::CaptureReader::new();
+                }
+                capture.read(&queue, channels, frames, &mut inputs);
+            }
+            if !remote && mixer_snapshot.connection.input_device == audio_io::SIM_INPUT_NAME {
                 for (ch_idx, buf) in inputs.iter_mut().enumerate() {
                     let activity =
                         ((phase * (0.35 + (ch_idx as f32 * 0.07))).sin() * 0.5 + 0.5).powf(2.0);
@@ -1364,21 +1566,10 @@ fn spawn_audio_loop(state: AppState, sample_rate: u32) {
                 }
             }
 
-            let mut result = {
+            let result = {
                 let mut eng = state.engine.write().await;
                 eng.process_block(&inputs, &mixer_snapshot)
             };
-
-            // Tom de teste limpo (1 kHz @ -18 dBFS) para validar recepção no OBS/vMix
-            if mixer_snapshot.connection.test_tone {
-                let inc = 2.0 * std::f32::consts::PI * 1000.0 / (sample_rate as f32);
-                for f in 0..frames {
-                    let s = tone_phase.sin() * 0.125;
-                    tone_phase = (tone_phase + inc) % (2.0 * std::f32::consts::PI);
-                    result.master_l[f] = s;
-                    result.master_r[f] = s;
-                }
-            }
 
             // Retorno de áudio em tempo real para o navegador (`/ws/monitor`)
             let solo_active = mixer_snapshot.any_solo_active();
@@ -1395,6 +1586,10 @@ fn spawn_audio_loop(state: AppState, sample_rate: u32) {
 
             // Entrega real para: (1) Saída WASAPI / fone local (com auto Solo/PFL), (2) Memória Compartilhada ASIO, (3) Gravador WAV
             if let Ok(mut rt) = state.runtime.lock() {
+                if state.dest_mode.load(std::sync::atomic::Ordering::Acquire)
+                    || state.remote_inputs.load(std::sync::atomic::Ordering::Acquire) != remote {
+                    continue;
+                }
                 if let Some(shm) = rt.shm_writer.as_mut() {
                     shm.push_stereo(&result.master_l, &result.master_r);
                 }
@@ -1411,31 +1606,29 @@ fn spawn_audio_loop(state: AppState, sample_rate: u32) {
                     let _ = tx.try_send(pcm);
                 }
 
-                let (mon_l, mon_r) = if mixer_snapshot.connection.local_monitor_follow_solo && solo_active {
+                let (mon_l, mon_r) = if !rt.virtual_output && mixer_snapshot.connection.local_monitor_follow_solo && solo_active {
                     (&result.cue_l, &result.cue_r)
                 } else {
                     (&result.master_l, &result.master_r)
                 };
 
-                if let Ok(mut out_q) = rt.output_queue.lock() {
-                    if out_q.len() > frames * 8 {
-                        out_q.clear();
-                    }
+                if rt.audio_handle.output_active.load(std::sync::atomic::Ordering::Acquire)
+                    && let Ok(mut out_q) = rt.output_queue.lock() {
+                    // Retém frames inteiros para preservar alinhamento L/R sob atraso do consumidor.
+                    let excess = out_q.len().saturating_add(frames * 2).saturating_sub(frames * 8);
+                    let discard = excess.min(out_q.len());
+                    out_q.drain(..discard);
                     for f in 0..frames {
                         out_q.push_back(mon_l[f]);
                         out_q.push_back(mon_r[f]);
                     }
                 }
 
-                if let Some(writer) = rt.wav_writer.as_mut() {
-                    for f in 0..frames {
-                        let l = (result.master_l[f].clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-                        let r = (result.master_r[f].clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-                        let _ = writer.write_sample(l);
-                        let _ = writer.write_sample(r);
-                    }
-                }
             }
+
+            send_recording(&state.recorder, || {
+                result.master_l.iter().zip(&result.master_r).flat_map(|(l, r)| [*l, *r]).collect()
+            });
 
             if let Some(alerts) = monitor.update(started.elapsed().as_secs_f64(), &result.meters, &mixer_snapshot) {
                 if let Ok(mut slot) = state.alerts.lock() {

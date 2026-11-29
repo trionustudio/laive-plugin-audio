@@ -48,7 +48,6 @@ impl X32OscAdapter {
             target_addr,
             socket,
         };
-        adapter.send_xremote().await?;
         info!("X32 OSC adapter inicializado para {}", target_addr);
         Ok(adapter)
     }
@@ -56,30 +55,21 @@ impl X32OscAdapter {
     pub async fn ping_info(&self) -> Result<bool, AdapterError> {
         self.send_message("/xinfo", vec![]).await?;
         let mut buf = [0u8; 1024];
-        match tokio::time::timeout(Duration::from_millis(450), self.socket.recv(&mut buf)).await {
-            Ok(Ok(len)) if len > 0 => Ok(true),
-            _ => {
-                warn!("X32 em {} não respondeu ao /xinfo (modo simulação ativo)", self.target_addr);
+        let result = tokio::time::timeout(Duration::from_millis(450), async {
+            loop {
+                let len = self.socket.recv(&mut buf).await?;
+                if is_xinfo_response(&buf[..len]) {
+                    return Ok::<_, std::io::Error>(true);
+                }
+            }
+        }).await;
+        match result {
+            Ok(answer) => Ok(answer?),
+            Err(_) => {
+                warn!("X32 em {} não confirmou /xinfo", self.target_addr);
                 Ok(false)
             }
         }
-    }
-
-    /// Mantém a assinatura de atualizações da X32 ativa (deve ser chamado a cada <10s).
-    pub async fn send_xremote(&self) -> Result<(), AdapterError> {
-        self.send_message("/xremote", vec![]).await
-    }
-
-    pub async fn set_channel_fader(&self, channel_1_based: usize, normalized_0_to_1: f32) -> Result<(), AdapterError> {
-        let addr = format!("/ch/{channel_1_based:02}/mix/fader");
-        self.send_message(&addr, vec![OscType::Float(normalized_0_to_1.clamp(0.0, 1.0))])
-            .await
-    }
-
-    pub async fn set_channel_mute(&self, channel_1_based: usize, mute: bool) -> Result<(), AdapterError> {
-        let addr = format!("/ch/{channel_1_based:02}/mix/on");
-        let on_value = if mute { 0 } else { 1 };
-        self.send_message(&addr, vec![OscType::Int(on_value)]).await
     }
 
     async fn send_message(&self, addr: &str, args: Vec<OscType>) -> Result<(), AdapterError> {
@@ -90,5 +80,35 @@ impl X32OscAdapter {
         let encoded = encoder::encode(&packet)?;
         self.socket.send(&encoded).await?;
         Ok(())
+    }
+}
+
+fn is_xinfo_response(data: &[u8]) -> bool {
+    matches!(rosc::decoder::decode_udp(data),
+        Ok(([], OscPacket::Message(message))) if message.addr == "/xinfo"
+            && matches!(message.args.as_slice(),
+                [OscType::String(_), OscType::String(_), OscType::String(model), OscType::String(_)]
+                    if model.to_ascii_uppercase().starts_with("X32")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requires_an_osc_xinfo_response() {
+        let packet = |addr: &str, args| encoder::encode(&OscPacket::Message(OscMessage {
+            addr: addr.into(),
+            args,
+        })).unwrap();
+        assert!(!is_xinfo_response(b"not OSC"));
+        assert!(!is_xinfo_response(&packet("/xremote", vec![])));
+        assert!(!is_xinfo_response(&packet("/xinfo", vec![])));
+        assert!(is_xinfo_response(&packet("/xinfo", vec![
+            OscType::String("192.168.0.2".into()),
+            OscType::String("FOH".into()),
+            OscType::String("X32".into()),
+            OscType::String("4.06".into()),
+        ])));
     }
 }

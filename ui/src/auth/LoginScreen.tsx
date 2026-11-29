@@ -19,8 +19,7 @@ export function LoginScreen() {
           <div className="login-body">
             <p>Login ainda não configurado.</p>
             <p className="muted">
-              Crie <code>ui/.env.local</code> com <code>VITE_WORKOS_CLIENT_ID=client_…</code> (WorkOS
-              Dashboard › API Keys) e cadastre <code>{window.location.origin}/</code> em Redirects.
+              Configure o WorkOS no servidor e cadastre <code>{window.location.origin}/</code> em Redirects.
             </p>
           </div>
         )}

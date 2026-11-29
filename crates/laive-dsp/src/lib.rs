@@ -1,4 +1,5 @@
 mod eq;
+mod fx;
 mod limiter;
 mod loudness;
 mod spectrum;
@@ -6,6 +7,8 @@ mod spectrum;
 use std::collections::VecDeque;
 
 use eq::EqChain;
+use fx::{Echo, Reverb};
+use std::f32::consts::{FRAC_1_SQRT_2, TAU};
 use limiter::Limiter;
 use loudness::LoudnessMeter;
 use laive_core::model::{
@@ -52,6 +55,9 @@ pub struct LiveAudioEngine {
     delay_line_l: Vec<f32>,
     delay_line_r: Vec<f32>,
     delay_write_pos: usize,
+    reverb: Reverb,
+    echo: Echo,
+    tone_phase: f32,
     limiter: Limiter,
     loudness: LoudnessMeter,
     history_60s: VecDeque<f32>,
@@ -78,6 +84,9 @@ impl LiveAudioEngine {
             delay_line_l: vec![0.0; max_delay_samples.max(1)],
             delay_line_r: vec![0.0; max_delay_samples.max(1)],
             delay_write_pos: 0,
+            reverb: Reverb::new(sr),
+            echo: Echo::new(sr),
+            tone_phase: 0.0,
             limiter: Limiter::new(sr),
             loudness: LoudnessMeter::new(sr),
             history_60s: VecDeque::from(vec![-24.0; 60]),
@@ -101,9 +110,10 @@ impl LiveAudioEngine {
         let mut cue_r = vec![0.0_f32; frames];
         let mut channels_db = vec![-60.0_f32; MAX_CHANNELS];
 
-        let any_solo = state.channels.iter().any(|c| c.solo_pfl)
-            || state.fx1_reverb.solo_pfl
-            || state.fx2_delay.solo_pfl;
+        let any_solo = state.any_solo_active();
+        let monitor_gain = db_to_gain(state.master.monitor_pfl_db);
+        let mut reverb_input = vec![0.0; frames];
+        let mut delay_input = vec![0.0; frames];
 
         // 1) Calcula envelopes por canal para Automixer de fala e Auto-Ducking
         let mut preacher_energy = 0.0_f32;
@@ -136,9 +146,6 @@ impl LiveAudioEngine {
             1.0
         };
 
-        let mut fx1_acc = 0.0_f32;
-        let mut fx2_acc = 0.0_f32;
-
         // 2) Processamento por canal e soma nos barramentos
         for (idx, ch) in state.channels.iter().enumerate() {
             let Some(buf) = inputs.get(idx) else {
@@ -155,7 +162,8 @@ impl LiveAudioEngine {
                 None => 1.0,
             };
 
-            let base_gain = db_to_gain(ch.trim_db) * db_to_gain(ch.fader_db) * sub_gain;
+            let trim_gain = db_to_gain(ch.trim_db);
+            let base_gain = trim_gain * db_to_gain(ch.fader_db) * sub_gain;
 
             // Automixer estilo Dugan simplificado para canais de fala
             let automix_gain = if state.automation.speech_automixer
@@ -194,8 +202,8 @@ impl LiveAudioEngine {
             let pan_l = ((1.0 - pan) * 0.5).sqrt();
             let pan_r = ((1.0 + pan) * 0.5).sqrt();
 
-            let reverb_send = db_to_gain(ch.reverb_send_db) * db_to_gain(state.fx1_reverb.fader_db);
-            let delay_send = db_to_gain(ch.delay_send_db) * db_to_gain(state.fx2_delay.fader_db);
+            let reverb_send = db_to_gain(ch.reverb_send_db);
+            let delay_send = db_to_gain(ch.delay_send_db);
 
             let mut peak = 0.0_f32;
             let sr = self.sample_rate;
@@ -251,23 +259,14 @@ impl LiveAudioEngine {
                     master_l[f] += processed * pan_l;
                     master_r[f] += processed * pan_r;
 
-                    if !state.fx1_reverb.mute && reverb_send > 0.0001 {
-                        let rev = processed * reverb_send * 0.35;
-                        master_l[f] += rev;
-                        master_r[f] += rev;
-                        fx1_acc = fx1_acc.max(rev.abs());
-                    }
-                    if !state.fx2_delay.mute && delay_send > 0.0001 {
-                        let del = processed * delay_send * 0.30;
-                        master_l[f] += del;
-                        master_r[f] += del;
-                        fx2_acc = fx2_acc.max(del.abs());
-                    }
+                    reverb_input[f] += processed * reverb_send;
+                    delay_input[f] += processed * delay_send;
                 }
 
                 if ch.solo_pfl {
-                    cue_l[f] += processed * pan_l;
-                    cue_r[f] += processed * pan_r;
+                    let pfl = s * trim_gain * FRAC_1_SQRT_2;
+                    cue_l[f] += pfl;
+                    cue_r[f] += pfl;
                 }
             }
 
@@ -278,12 +277,26 @@ impl LiveAudioEngine {
             channels_db[idx] = if ch.mute { -60.0 } else { gain_to_db(peak) };
         }
 
-        // 3) Master Bus: Loudness Auto-Target + Limiter + Lip-Sync Delay
+        self.reverb.configure(state.fx1_reverb.decay_or_time_ms, state.fx1_reverb.hpf_hz, self.sample_rate);
+        self.echo.configure(state.fx2_delay.decay_or_time_ms, state.fx2_delay.hpf_hz, self.sample_rate);
+        let reverb_gain = if state.fx1_reverb.mute { 0.0 } else { db_to_gain(state.fx1_reverb.fader_db) };
+        let delay_gain = if state.fx2_delay.mute { 0.0 } else { db_to_gain(state.fx2_delay.fader_db) };
+        let mut fx1_acc = 0.0_f32;
+        let mut fx2_acc = 0.0_f32;
+
+        // 3) Retornos de efeitos e Master ST.
+        let test_tone = state.connection.test_tone;
         let master_gain = if state.master.mute {
             0.0
+        } else if test_tone {
+            db_to_gain(state.master.fader_db)
         } else {
             db_to_gain(state.master.fader_db) * db_to_gain(self.loudness_corr_db)
         };
+        if !test_tone {
+            self.tone_phase = 0.0;
+        }
+        let tone_step = TAU * 1000.0 / self.sample_rate;
         let ceiling = db_to_gain(state.master.ceiling_dbtp);
         let limit = if state.master.limiter_enabled { ceiling } else { f32::INFINITY };
         let delay_samples = ((state.master.lip_sync_delay_ms.clamp(0.0, 300.0) / 1000.0)
@@ -294,6 +307,30 @@ impl LiveAudioEngine {
         let mut peak_r = 0.0_f32;
 
         for f in 0..frames {
+            let (wet_l, wet_r) = self.reverb.process(reverb_input[f]);
+            let echo = self.echo.process(delay_input[f]);
+            let (rev_l, rev_r) = (wet_l * reverb_gain, wet_r * reverb_gain);
+            let del = echo * delay_gain;
+            fx1_acc = fx1_acc.max(rev_l.abs()).max(rev_r.abs());
+            fx2_acc = fx2_acc.max(del.abs());
+            master_l[f] += rev_l + del;
+            master_r[f] += rev_r + del;
+            if state.fx1_reverb.solo_pfl {
+                cue_l[f] += wet_l;
+                cue_r[f] += wet_r;
+            }
+            if state.fx2_delay.solo_pfl {
+                cue_l[f] += echo;
+                cue_r[f] += echo;
+            }
+
+            if test_tone {
+                let tone = self.tone_phase.sin() * 0.125;
+                self.tone_phase = (self.tone_phase + tone_step) % TAU;
+                master_l[f] = tone;
+                master_r[f] = tone;
+            }
+
             // Limiter sempre no caminho (latência fixa); desligado = teto infinito.
             let (mut l, mut r) =
                 self.limiter.process(master_l[f] * master_gain, master_r[f] * master_gain, limit);
@@ -307,17 +344,20 @@ impl LiveAudioEngine {
             self.delay_line_l[self.delay_write_pos] = l;
             self.delay_line_r[self.delay_write_pos] = r;
             let read_pos = (self.delay_write_pos + dl_len - (delay_samples % dl_len)) % dl_len;
-            let out_l = self.delay_line_l[read_pos];
-            let out_r = self.delay_line_r[read_pos];
+            // Silencia imediatamente, inclusive amostras anteriores no delay e no lookahead.
+            let out_l = if state.master.mute { 0.0 } else { self.delay_line_l[read_pos] };
+            let out_r = if state.master.mute { 0.0 } else { self.delay_line_r[read_pos] };
             self.delay_write_pos = (self.delay_write_pos + 1) % dl_len;
 
             master_l[f] = out_l;
             master_r[f] = out_r;
 
-            if !any_solo {
-                let mon_gain = db_to_gain(state.master.monitor_pfl_db);
-                cue_l[f] = out_l * mon_gain;
-                cue_r[f] = out_r * mon_gain;
+            if any_solo {
+                cue_l[f] *= monitor_gain;
+                cue_r[f] *= monitor_gain;
+            } else {
+                cue_l[f] = out_l * monitor_gain;
+                cue_r[f] = out_r * monitor_gain;
             }
 
             peak_l = peak_l.max(out_l.abs());
@@ -331,7 +371,7 @@ impl LiveAudioEngine {
 
         // Correção automática de loudness: integrador lento (T=6 s). O medidor já enxerga o ganho
         // aplicado e responde com atraso de ~1,5 s, então o ganho do laço tem que ser baixo.
-        if state.automation.loudness_auto && m.short_term_lufs > -45.0 {
+        if !test_tone && state.automation.loudness_auto && m.short_term_lufs > -45.0 {
             let err_db = state.automation.target_lufs - m.short_term_lufs;
             self.loudness_corr_db = (self.loudness_corr_db + err_db * dt / 6.0).clamp(-6.0, 6.0);
         } else {
@@ -396,6 +436,101 @@ mod tests {
         assert!(res.meters.pfl_active);
         assert!(res.cue_l.iter().any(|&v| v.abs() > 0.01));
         assert!(res.master_l.iter().any(|&v| v.abs() > 0.01));
+    }
+
+    fn clean_mix() -> MixerState {
+        let mut state = MixerState::default_church_setup();
+        state.automation.speech_automixer = false;
+        state.automation.level_assistant = false;
+        state.automation.auto_ducking = false;
+        state.automation.loudness_auto = false;
+        state.master.limiter_enabled = false;
+        for channel in &mut state.channels {
+            channel.mute = true;
+            channel.reverb_send_db = -60.0;
+            channel.delay_send_db = -60.0;
+        }
+        let channel = &mut state.channels[0];
+        channel.mute = false;
+        channel.trim_db = 0.0;
+        channel.fader_db = 0.0;
+        channel.eq.enabled = false;
+        channel.gate_enabled = false;
+        channel.comp = CompIntensity::Off;
+        state
+    }
+
+    #[test]
+    fn pfl_ignores_channel_fader_pan_mute_and_subgroup() {
+        let mut state = clean_mix();
+        state.channels[0].fader_db = -60.0;
+        state.channels[0].pan = -1.0;
+        state.channels[0].mute = true;
+        state.channels[0].solo_pfl = true;
+        for subgroup in &mut state.subgroups {
+            subgroup.mute = true;
+        }
+
+        let mixed = LiveAudioEngine::new(48_000).process_block(&[vec![0.25; 128]], &state);
+        assert!(mixed.master_l.iter().all(|&sample| sample == 0.0));
+        assert!(mixed.cue_l.iter().all(|&sample| sample > 0.1));
+        assert_eq!(mixed.cue_l, mixed.cue_r);
+    }
+
+    #[test]
+    fn delay_return_uses_time_and_fx_solo_is_pre_fader() {
+        let mut state = clean_mix();
+        state.channels[0].delay_send_db = 0.0;
+        state.fx2_delay.fader_db = -60.0;
+        state.fx2_delay.mute = true;
+        state.fx2_delay.solo_pfl = true;
+        state.fx2_delay.decay_or_time_ms = 80.0;
+        let mut engine = LiveAudioEngine::new(48_000);
+        let mut impulse = vec![0.0; 4096];
+        impulse[0] = 0.5;
+
+        let mixed = engine.process_block(&[impulse], &state);
+        assert!(mixed.cue_l[..3840].iter().all(|&sample| sample == 0.0));
+        assert!(mixed.cue_l[3840].abs() > 0.05);
+        assert!(mixed.master_l[3840..].iter().all(|&sample| sample == 0.0));
+    }
+
+    #[test]
+    fn reverb_has_stereo_tail_after_the_dry_input_stops() {
+        let mut state = clean_mix();
+        state.channels[0].reverb_send_db = 0.0;
+        state.fx1_reverb.fader_db = 0.0;
+        let mut engine = LiveAudioEngine::new(48_000);
+        let mut impulse = vec![0.0; 960];
+        impulse[0] = 0.5;
+
+        let first = engine.process_block(&[impulse], &state);
+        assert_eq!(first.meters.fx1_db, -60.0);
+        let tail = engine.process_block(&[vec![0.0; 4800]], &state);
+        assert!(tail.master_l.iter().any(|&sample| sample.abs() > 0.001));
+        assert!(tail.master_r.iter().any(|&sample| sample.abs() > 0.001));
+        assert_ne!(tail.master_l, tail.master_r);
+    }
+
+    #[test]
+    fn test_tone_obeys_master_mute_limiter_and_lip_sync() {
+        let mut state = clean_mix();
+        state.connection.test_tone = true;
+        state.master.limiter_enabled = true;
+        state.master.ceiling_dbtp = -30.0;
+        state.master.lip_sync_delay_ms = 10.0;
+        let input = [vec![0.0; 2048]];
+        let mut engine = LiveAudioEngine::new(48_000);
+
+        let mixed = engine.process_block(&input, &state);
+        let peak = mixed.master_l.iter().map(|sample| sample.abs()).fold(0.0, f32::max);
+        assert!(peak > 0.02 && peak <= db_to_gain(-30.0));
+        assert!(mixed.master_l[..480].iter().all(|&sample| sample == 0.0));
+
+        state.master.mute = true;
+        let muted = engine.process_block(&input, &state);
+        assert!(muted.master_l.iter().all(|&sample| sample == 0.0));
+        assert_eq!(muted.meters.master_l_db, -60.0);
     }
 
     /// O laço de loudness_auto mede a própria saída com atraso; tem que convergir sem oscilar.

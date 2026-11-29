@@ -2,7 +2,7 @@
  * Laive Audio — CoreAudio AudioServerPlugIn (HAL) para macOS
  *
  * Expõe um dispositivo de entrada estéreo nativo ("Laive Audio", 48 kHz, Float32)
- * para OBS Studio, vMix/Wirecast, Logic e qualquer DAW do macOS, lendo o ring buffer
+ * para OBS Studio, Wirecast, Logic e outras DAWs do macOS, lendo o ring buffer
  * POSIX `/laive_audio_v1` escrito pelo `laive-server`.
  *
  * Compilar no macOS: ./build-macos.sh
@@ -15,10 +15,14 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../shared/laive_shm.h"
@@ -28,97 +32,181 @@
 #define kObjectID_Device 2
 #define kObjectID_Stream_Input 3
 
-#define kDevice_SampleRate 48000.0
-#define kDevice_Channels 2
-#define kDevice_RingBufferFrames 4096
+#define kDevice_SampleRate ((Float64)LAIVE_SAMPLE_RATE)
+#define kDevice_Channels LAIVE_CHANNELS
+#define kDevice_RingBufferFrames LAIVE_RING_FRAMES
+#define kProducerBlockFrames (LAIVE_SAMPLE_RATE / 50u)
+
+_Static_assert(sizeof(Float32) == sizeof(uint32_t), "Laive PCM ABI");
+_Static_assert(offsetof(LaiveSharedAudioRing, interleaved_pcm) == 24, "Laive SHM ABI");
 
 static pthread_mutex_t gPlugInMutex = PTHREAD_MUTEX_INITIALIZER;
 static UInt32 gPlugInRefCount = 0;
 static AudioServerPlugInHostRef gPlugInHost = NULL;
 
-static Float64 gSampleRate = kDevice_SampleRate;
-static UInt32 gIOClientsRunning = 0;
-static UInt64 gAnchorHostTime = 0;
+static _Atomic UInt32 gIOClientsRunning = 0;
+static _Atomic UInt64 gAnchorHostTime = 0;
+static _Atomic UInt64 gClockSeed = 0;
 static Float64 gHostTicksPerFrame = 0.0;
 
-static int gShmFd = -1;
+static pthread_mutex_t gShmMutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_t gShmThread;
+static _Atomic bool gShmThreadRunning = false;
+static _Atomic bool gShmNeedsRefresh = true;
 static LaiveSharedAudioRing *gShmRing = NULL;
 static uint32_t gLocalReadIndex = 0;
+static bool gRingPrimed = false;
+static UInt64 gCachedCycle = 0;
+static UInt32 gCachedFrames = 0;
+static Float32 gCachedInput[LAIVE_RING_FRAMES * LAIVE_CHANNELS];
 
-static void LaiveShm_Close(void) {
-    if (gShmRing != NULL && gShmRing != MAP_FAILED) {
+// As funções Locked usam gShmMutex. Apenas a thread auxiliar abre e mapeia o objeto
+// durante I/O; o callback de áudio usa trylock e nunca aguarda a thread auxiliar.
+static void LaiveShm_CloseLocked(void) {
+    if (gShmRing != NULL) {
         munmap(gShmRing, sizeof(LaiveSharedAudioRing));
+        gShmRing = NULL;
     }
-    gShmRing = NULL;
-    if (gShmFd >= 0) {
-        close(gShmFd);
-        gShmFd = -1;
-    }
+    gRingPrimed = false;
+    gCachedFrames = 0;
 }
 
-static Boolean LaiveShm_EnsureOpen(void) {
+static bool LaiveShm_Compatible(const LaiveSharedAudioRing *ring) {
+    return __atomic_load_n(&ring->magic, __ATOMIC_ACQUIRE) == LAIVE_SHM_MAGIC
+        && __atomic_load_n(&ring->version, __ATOMIC_RELAXED) == LAIVE_SHM_VERSION
+        && __atomic_load_n(&ring->sample_rate, __ATOMIC_RELAXED) == LAIVE_SAMPLE_RATE
+        && __atomic_load_n(&ring->channels, __ATOMIC_RELAXED) == LAIVE_CHANNELS;
+}
+
+static void LaiveShm_RefreshLocked(void) {
     if (gShmRing != NULL) {
-        if (gShmRing->magic == LAIVE_SHM_MAGIC && gShmRing->version == LAIVE_SHM_VERSION) {
-            return true;
+        if (LaiveShm_Compatible(gShmRing)) {
+            return;
         }
-        LaiveShm_Close();
+        LaiveShm_CloseLocked();
     }
-    int fd = shm_open("/laive_audio_v1", O_RDWR, 0666);
+    int fd = shm_open(LAIVE_SHM_POSIX_NAME, O_RDWR, 0);
     if (fd < 0) {
-        return false;
+        return;
     }
-    void *ptr = mmap(NULL, sizeof(LaiveSharedAudioRing), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (ptr == MAP_FAILED) {
+    struct stat metadata;
+    if (fstat(fd, &metadata) != 0 || metadata.st_size < (off_t)sizeof(LaiveSharedAudioRing)) {
         close(fd);
-        return false;
+        return;
     }
-    LaiveSharedAudioRing *ring = (LaiveSharedAudioRing *)ptr;
-    if (ring->magic != LAIVE_SHM_MAGIC || ring->version != LAIVE_SHM_VERSION) {
-        munmap(ptr, sizeof(LaiveSharedAudioRing));
-        close(fd);
-        return false;
+    LaiveSharedAudioRing *ring = mmap(NULL, sizeof(*ring), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (ring == MAP_FAILED) {
+        return;
     }
-    gShmFd = fd;
+    if (!LaiveShm_Compatible(ring)) {
+        munmap(ring, sizeof(*ring));
+        return;
+    }
     gShmRing = ring;
-    uint32_t w = __atomic_load_n(&ring->write_index, __ATOMIC_ACQUIRE);
-    gLocalReadIndex = (w > 512) ? (w - 512) : 0;
+    gLocalReadIndex = __atomic_load_n(&ring->write_index, __ATOMIC_ACQUIRE);
+}
+
+static void *LaiveShm_RefreshThread(void *unused) {
+    (void)unused;
+    const struct timespec retry = { .tv_sec = 0, .tv_nsec = 100000000L };
+    while (atomic_load(&gShmThreadRunning)) {
+        if (atomic_load(&gShmNeedsRefresh)) {
+            pthread_mutex_lock(&gShmMutex);
+            LaiveShm_RefreshLocked();
+            atomic_store(&gShmNeedsRefresh, gShmRing == NULL);
+            pthread_mutex_unlock(&gShmMutex);
+        }
+        nanosleep(&retry, NULL);
+    }
+    return NULL;
+}
+
+// Chamado sob gPlugInMutex. A thread auxiliar usa apenas gShmMutex.
+static void LaiveShm_Stop(void) {
+    if (atomic_exchange(&gShmThreadRunning, false)) {
+        pthread_join(gShmThread, NULL);
+    }
+    pthread_mutex_lock(&gShmMutex);
+    LaiveShm_CloseLocked();
+    pthread_mutex_unlock(&gShmMutex);
+}
+
+static bool LaiveShm_FillLocked(Float32 *out, UInt32 frameCount) {
+    LaiveSharedAudioRing *ring = gShmRing;
+    if (ring == NULL || !LaiveShm_Compatible(ring)) {
+        atomic_store(&gShmNeedsRefresh, true);
+        gRingPrimed = false;
+        return false;
+    }
+    uint32_t write = __atomic_load_n(&ring->write_index, __ATOMIC_ACQUIRE);
+    uint32_t available = write - gLocalReadIndex;
+    uint32_t prefill = kProducerBlockFrames + frameCount;
+    if (prefill > LAIVE_RING_FRAMES - kProducerBlockFrames) {
+        prefill = LAIVE_RING_FRAMES - kProducerBlockFrames;
+    }
+
+    if (available > LAIVE_RING_FRAMES) {
+        gLocalReadIndex = write;
+        available = 0;
+        gRingPrimed = false;
+    } else if (available > LAIVE_RING_FRAMES - kProducerBlockFrames) {
+        gLocalReadIndex = write - prefill;
+        available = prefill;
+    }
+    if (available < frameCount) {
+        gRingPrimed = false;
+    }
+    if (available >= prefill) {
+        gRingPrimed = true;
+    }
+    if (!gRingPrimed) {
+        return false;
+    }
+
+    for (UInt32 frame = 0; frame < frameCount; ++frame) {
+        uint32_t slot = (gLocalReadIndex % LAIVE_RING_FRAMES) * LAIVE_CHANNELS;
+        for (UInt32 channel = 0; channel < LAIVE_CHANNELS; ++channel) {
+            uint32_t bits = __atomic_load_n(&ring->interleaved_pcm[slot + channel], __ATOMIC_RELAXED);
+            memcpy(&out[frame * LAIVE_CHANNELS + channel], &bits, sizeof(bits));
+        }
+        gLocalReadIndex++;
+    }
     __atomic_store_n(&ring->read_index, gLocalReadIndex, __ATOMIC_RELEASE);
     return true;
 }
 
-static void LaiveShm_ReadFrames(Float32 *outInterleaved, UInt32 frameCount) {
-    if (!LaiveShm_EnsureOpen()) {
-        memset(outInterleaved, 0, frameCount * kDevice_Channels * sizeof(Float32));
+static void LaiveShm_ReadFrames(Float32 *out, UInt32 frames, const AudioServerPlugInIOCycleInfo *cycle) {
+    if (frames == 0) {
         return;
     }
-    uint32_t w = __atomic_load_n(&gShmRing->write_index, __ATOMIC_ACQUIRE);
-    uint32_t avail = w - gLocalReadIndex;
-
-    // Se o escritor deu a volta no anel, salta para uma posição segura atrás do write_index.
-    if (avail > LAIVE_RING_FRAMES - frameCount) {
-        gLocalReadIndex = w - (frameCount * 2);
-        avail = w - gLocalReadIndex;
-    }
-
-    if (avail < frameCount) {
-        memset(outInterleaved, 0, frameCount * kDevice_Channels * sizeof(Float32));
+    size_t bytes = (size_t)frames * LAIVE_CHANNELS * sizeof(Float32);
+    if (frames > LAIVE_RING_FRAMES - kProducerBlockFrames || pthread_mutex_trylock(&gShmMutex) != 0) {
+        memset(out, 0, bytes);
         return;
     }
 
-    for (UInt32 f = 0; f < frameCount; ++f) {
-        uint32_t slot = (gLocalReadIndex % LAIVE_RING_FRAMES) * LAIVE_CHANNELS;
-        outInterleaved[f * 2] = gShmRing->interleaved_pcm[slot];
-        outInterleaved[f * 2 + 1] = gShmRing->interleaved_pcm[slot + 1];
-        gLocalReadIndex++;
+    // Clientes que leem o mesmo ciclo ouvem o mesmo PCM e avançam o anel uma só vez.
+    if (cycle != NULL && frames == gCachedFrames && cycle->mIOCycleCounter == gCachedCycle) {
+        memcpy(out, gCachedInput, bytes);
+    } else {
+        if (!LaiveShm_FillLocked(out, frames)) {
+            memset(out, 0, bytes);
+        }
+        if (cycle != NULL) {
+            gCachedFrames = frames;
+            gCachedCycle = cycle->mIOCycleCounter;
+            memcpy(gCachedInput, out, bytes);
+        }
     }
-    __atomic_store_n(&gShmRing->read_index, gLocalReadIndex, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&gShmMutex);
 }
 
 static void UpdateHostTicksPerFrame(void) {
     struct mach_timebase_info tb;
     mach_timebase_info(&tb);
     Float64 nanosPerTick = (Float64)tb.numer / (Float64)tb.denom;
-    gHostTicksPerFrame = (1000000000.0 / gSampleRate) / nanosPerTick;
+    gHostTicksPerFrame = (1000000000.0 / kDevice_SampleRate) / nanosPerTick;
 }
 
 // ───────────────────── COM / IUnknown ─────────────────────
@@ -152,7 +240,7 @@ static ULONG Laive_Release(void *inDriver) {
     pthread_mutex_lock(&gPlugInMutex);
     UInt32 count = (gPlugInRefCount > 0) ? --gPlugInRefCount : 0;
     if (count == 0) {
-        LaiveShm_Close();
+        LaiveShm_Stop();
     }
     pthread_mutex_unlock(&gPlugInMutex);
     return count;
@@ -288,7 +376,7 @@ static OSStatus Laive_IsPropertySettable(AudioServerPlugInDriverRef inDriver, Au
 static AudioStreamBasicDescription MakeStreamFormat(void) {
     AudioStreamBasicDescription fmt;
     memset(&fmt, 0, sizeof(fmt));
-    fmt.mSampleRate = gSampleRate;
+    fmt.mSampleRate = kDevice_SampleRate;
     fmt.mFormatID = kAudioFormatLinearPCM;
     fmt.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
     fmt.mBytesPerPacket = kDevice_Channels * sizeof(Float32);
@@ -475,7 +563,7 @@ static OSStatus Laive_GetPropertyData(AudioServerPlugInDriverRef inDriver, Audio
             *outDataSize = sizeof(UInt32);
             return noErr;
         case kAudioDevicePropertyNominalSampleRate:
-            *(Float64 *)outData = gSampleRate;
+            *(Float64 *)outData = kDevice_SampleRate;
             *outDataSize = sizeof(Float64);
             return noErr;
         case kAudioDevicePropertyAvailableNominalSampleRates: {
@@ -537,8 +625,15 @@ static OSStatus Laive_StartIO(AudioServerPlugInDriverRef inDriver, AudioObjectID
     (void)inDriver; (void)inDeviceObjectID; (void)inClientID;
     pthread_mutex_lock(&gPlugInMutex);
     if (gIOClientsRunning == 0) {
-        gAnchorHostTime = mach_absolute_time();
-        LaiveShm_EnsureOpen();
+        atomic_store(&gAnchorHostTime, mach_absolute_time());
+        atomic_fetch_add(&gClockSeed, 1);
+        atomic_store(&gShmNeedsRefresh, true);
+        atomic_store(&gShmThreadRunning, true);
+        if (pthread_create(&gShmThread, NULL, LaiveShm_RefreshThread, NULL) != 0) {
+            atomic_store(&gShmThreadRunning, false);
+            pthread_mutex_unlock(&gPlugInMutex);
+            return kAudioHardwareUnspecifiedError;
+        }
     }
     gIOClientsRunning++;
     pthread_mutex_unlock(&gPlugInMutex);
@@ -548,8 +643,8 @@ static OSStatus Laive_StartIO(AudioServerPlugInDriverRef inDriver, AudioObjectID
 static OSStatus Laive_StopIO(AudioServerPlugInDriverRef inDriver, AudioObjectID inDeviceObjectID, UInt32 inClientID) {
     (void)inDriver; (void)inDeviceObjectID; (void)inClientID;
     pthread_mutex_lock(&gPlugInMutex);
-    if (gIOClientsRunning > 0) {
-        gIOClientsRunning--;
+    if (gIOClientsRunning > 0 && --gIOClientsRunning == 0) {
+        LaiveShm_Stop();
     }
     pthread_mutex_unlock(&gPlugInMutex);
     return noErr;
@@ -558,12 +653,13 @@ static OSStatus Laive_StopIO(AudioServerPlugInDriverRef inDriver, AudioObjectID 
 static OSStatus Laive_GetZeroTimeStamp(AudioServerPlugInDriverRef inDriver, AudioObjectID inDeviceObjectID,
                                        UInt32 inClientID, Float64 *outSampleTime, UInt64 *outHostTime, UInt64 *outSeed) {
     (void)inDriver; (void)inDeviceObjectID; (void)inClientID;
+    UInt64 anchor = atomic_load(&gAnchorHostTime);
     UInt64 now = mach_absolute_time();
     Float64 ticksPerCycle = gHostTicksPerFrame * (Float64)kDevice_RingBufferFrames;
-    UInt64 cycles = (UInt64)((Float64)(now - gAnchorHostTime) / ticksPerCycle);
+    UInt64 cycles = (UInt64)((Float64)(now - anchor) / ticksPerCycle);
     *outSampleTime = (Float64)(cycles * kDevice_RingBufferFrames);
-    *outHostTime = gAnchorHostTime + (UInt64)((Float64)cycles * ticksPerCycle);
-    *outSeed = 1;
+    *outHostTime = anchor + (UInt64)((Float64)cycles * ticksPerCycle);
+    *outSeed = atomic_load(&gClockSeed);
     return noErr;
 }
 
@@ -588,9 +684,9 @@ static OSStatus Laive_DoIOOperation(AudioServerPlugInDriverRef inDriver, AudioOb
                                     UInt32 inIOBufferFrameSize, const AudioServerPlugInIOCycleInfo *inIOCycleInfo,
                                     void *ioMainBuffer, void *ioSecondaryBuffer) {
     (void)inDriver; (void)inDeviceObjectID; (void)inStreamObjectID; (void)inClientID;
-    (void)inIOCycleInfo; (void)ioSecondaryBuffer;
+    (void)ioSecondaryBuffer;
     if (inOperationID == kAudioServerPlugInIOOperationReadInput && ioMainBuffer != NULL) {
-        LaiveShm_ReadFrames((Float32 *)ioMainBuffer, inIOBufferFrameSize);
+        LaiveShm_ReadFrames((Float32 *)ioMainBuffer, inIOBufferFrameSize, inIOCycleInfo);
     }
     return noErr;
 }

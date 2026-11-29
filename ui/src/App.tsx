@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { useAuth } from './auth/AuthProvider';
 import { LoginScreen } from './auth/LoginScreen';
 import { AccountView } from './components/AccountView';
@@ -7,7 +7,6 @@ import { Console } from './components/Console';
 import { ConnectionView } from './components/ConnectionView';
 import { EqStage } from './components/EqStage';
 import { AlertsBar } from './components/AlertsBar';
-import { CopilotView } from './components/CopilotView';
 import { Header } from './components/Header';
 import { LoudnessBars } from './components/LoudnessBars';
 import { MasterRail } from './components/MasterRail';
@@ -20,6 +19,8 @@ import { useLaiveSocket } from './hooks/useLaiveSocket';
 import { useWebMonitor } from './hooks/useWebMonitor';
 import type { MainTab } from './types/mixer';
 
+const CopilotView = lazy(() => import('./components/CopilotView').then(({ CopilotView }) => ({ default: CopilotView })));
+
 export function App() {
   const { status } = useAuth();
   if (status !== 'signed_in') return <LoginScreen />;
@@ -28,7 +29,7 @@ export function App() {
 
 function Panel() {
   const { getAccessToken, signOut } = useAuth();
-  const { mixer, meters, alerts, hostInfo, connected, error, sendCommand } = useLaiveSocket({
+  const { mixer, meters, alerts, hostInfo, connected, error, commandError, dismissCommandError, sendCommand } = useLaiveSocket({
     getToken: getAccessToken,
     onUnauthorized: signOut,
   });
@@ -73,12 +74,20 @@ function Panel() {
     );
   }
 
+  const commandNotice = commandError && (
+    <div className="row">
+      <span className="warn-text" role="alert">{commandError}</span>
+      <button type="button" className="btn btn-ghost" onClick={dismissCommandError}>Fechar aviso</button>
+    </div>
+  );
+
   // Primeira execução: escolhe se este PC é Estação de Mixagem (técnico) ou Receptor (OBS/vMix).
   if (mixer.connection.machine_profile === null) {
     return (
-      <ProfilePicker
-        onSelect={(profile) => sendCommand({ type: 'set_machine_profile', profile })}
-      />
+      <>
+        {commandNotice}
+        <ProfilePicker onSelect={(profile) => sendCommand({ type: 'set_machine_profile', profile })} />
+      </>
     );
   }
 
@@ -89,6 +98,8 @@ function Panel() {
         meters={meters}
         hostInfo={hostInfo}
         connected={connected}
+        monitor={webMonitor}
+        notice={commandNotice}
         onCommand={sendCommand}
       />
     );
@@ -110,6 +121,7 @@ function Panel() {
           monitor={webMonitor}
           onToggleRecord={() => sendCommand({ type: 'toggle_recording' })}
         />
+        {commandNotice}
         <AlertsBar
           alerts={alerts}
           onSelectChannel={(i) => {
@@ -139,7 +151,11 @@ function Panel() {
           </div>
         )}
         {tab === 'scenes' && <ScenesView mixer={mixer} onCommand={sendCommand} />}
-        {tab === 'assistant' && <CopilotView getToken={getAccessToken} />}
+        {tab === 'assistant' && (
+          <Suspense fallback={<p className="muted" role="status">Carregando o assistente…</p>}>
+            <CopilotView getToken={getAccessToken} />
+          </Suspense>
+        )}
         {tab === 'connection' && <ConnectionView mixer={mixer} hostInfo={hostInfo} onCommand={sendCommand} />}
         {tab === 'account' && <AccountView />}
       </div>

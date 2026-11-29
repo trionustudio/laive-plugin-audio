@@ -2,14 +2,14 @@
 //! Pasta: %APPDATA%\LaiveAudioDriver (Windows) ou ~/.local/share/laive-audio-driver.
 
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use laive_core::model::{Bank, ChannelColor, EqUserPreset, MachineProfile, MixerState, ScenePreset};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-fn data_dir() -> PathBuf {
-    
+pub(crate) fn data_dir() -> PathBuf {
     std::env::var_os("APPDATA")
         .map(|p| PathBuf::from(p).join("LaiveAudioDriver"))
         .or_else(|| {
@@ -31,12 +31,7 @@ fn load_from(path: &Path) -> Vec<EqUserPreset> {
 
 /// Grava em arquivo temporário e renomeia: queda de energia não corrompe a lista.
 fn save_to(path: &Path, presets: &[EqUserPreset]) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_string_pretty(presets)?)?;
-    fs::rename(&tmp, path)
+    write_json_path(path, presets)
 }
 
 /// `None` = primeira execução (sem arquivo): o chamador mantém os padrões e os grava.
@@ -45,10 +40,8 @@ pub fn load_presets() -> Option<Vec<EqUserPreset>> {
     path.exists().then(|| load_from(&path))
 }
 
-pub fn save_presets(presets: &[EqUserPreset]) {
-    if let Err(e) = save_to(&presets_path(), presets) {
-        warn!("Não foi possível gravar os presets de EQ: {e}");
-    }
+pub fn save_presets(presets: &[EqUserPreset]) -> io::Result<()> {
+    save_to(&presets_path(), presets)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -70,20 +63,34 @@ struct SceneStore {
     scenes: Vec<ScenePreset>,
 }
 
-fn try_write_json<T: Serialize>(name: &str, value: &T) -> std::io::Result<()> {
-    let path = data_dir().join(name);
+fn try_write_json<T: Serialize>(name: &str, value: &T) -> io::Result<()> {
+    write_json_path(&data_dir().join(name), value)
+}
+
+pub(crate) fn write_json_path<T: Serialize + ?Sized>(path: &Path, value: &T) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_string_pretty(value)?)?;
-    fs::rename(&tmp, &path)
-}
-
-fn write_json<T: Serialize>(name: &str, value: &T) {
-    if let Err(e) = try_write_json(name, value) {
-        warn!("Não foi possível gravar {name}: {e}");
+    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        serde_json::to_writer_pretty(&mut file, value)?;
+        file.flush()?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
+    result
 }
 
 /// Pasta de conversas com a IA. O servidor só valida a forma e guarda; quem organiza é a interface.
@@ -130,63 +137,140 @@ pub const MAX_CHAT_FOLDERS: usize = 100;
 pub const MAX_SAVED_CHATS: usize = 500;
 static CHAT_HISTORY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-pub fn load_chat_history() -> ChatHistory {
-    let _g = CHAT_HISTORY_LOCK.lock();
-    read_json(CHAT_HISTORY_FILE).unwrap_or_default()
+#[cfg(test)]
+mod chat_isolation_tests {
+    use super::*;
+
+    #[test]
+    fn history_scopes_users_and_keeps_legacy_local() {
+        assert_eq!(chat_history_file(None), CHAT_HISTORY_FILE);
+        assert_ne!(chat_history_file(Some("user_first")), chat_history_file(Some("user_second")));
+        assert_ne!(chat_history_file(Some("user_first")), CHAT_HISTORY_FILE);
+    }
+
+    #[test]
+    fn history_rejects_a_stale_revision() {
+        let history = ChatHistory::default();
+        let initial = VersionedChatHistory::default();
+        let saved = initial.replace(history.clone(), None).unwrap();
+        assert!(matches!(saved.replace(history, None), Err(ChatHistoryError::Conflict)));
+    }
 }
 
-/// Rejeita o que não cabe nos limites; o resto o chamador grava como veio.
-pub fn save_chat_history(h: &ChatHistory) -> Result<(), String> {
-    if h.folders.len() > MAX_CHAT_FOLDERS || h.chats.len() > MAX_SAVED_CHATS {
-        return Err(format!("Limite de {MAX_CHAT_FOLDERS} pastas e {MAX_SAVED_CHATS} conversas."));
+fn chat_history_file(user_id: Option<&str>) -> String {
+    user_id.map_or_else(|| CHAT_HISTORY_FILE.to_owned(), |id| format!("copilot-{id}.json"))
+}
+
+#[derive(Serialize, Deserialize, Default)]
+pub struct VersionedChatHistory {
+    #[serde(default)]
+    pub revision: Option<uuid::Uuid>,
+    #[serde(flatten)]
+    pub history: ChatHistory,
+}
+
+#[derive(Debug)]
+pub enum ChatHistoryError {
+    Conflict,
+    Limit,
+    Storage(std::io::Error),
+}
+
+impl VersionedChatHistory {
+    fn replace(self, history: ChatHistory, expected: Option<uuid::Uuid>) -> Result<Self, ChatHistoryError> {
+        if self.revision != expected {
+            return Err(ChatHistoryError::Conflict);
+        }
+        if history.folders.len() > MAX_CHAT_FOLDERS || history.chats.len() > MAX_SAVED_CHATS {
+            return Err(ChatHistoryError::Limit);
+        }
+        Ok(Self { revision: Some(uuid::Uuid::new_v4()), history })
     }
-    let _g = CHAT_HISTORY_LOCK.lock();
-    try_write_json(CHAT_HISTORY_FILE, h).map_err(|e| format!("Não foi possível gravar o histórico: {e}"))
+}
+
+fn read_chat_history(file: &str) -> Result<VersionedChatHistory, ChatHistoryError> {
+    match fs::read(data_dir().join(file)) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|error| ChatHistoryError::Storage(std::io::Error::other(error))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(VersionedChatHistory::default()),
+        Err(error) => Err(ChatHistoryError::Storage(error)),
+    }
+}
+
+pub fn load_chat_history(user_id: Option<&str>) -> Result<VersionedChatHistory, ChatHistoryError> {
+    let _guard = CHAT_HISTORY_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    read_chat_history(&chat_history_file(user_id))
+}
+
+pub fn save_chat_history(
+    user_id: Option<&str>,
+    request: VersionedChatHistory,
+) -> Result<Option<uuid::Uuid>, ChatHistoryError> {
+    let _guard = CHAT_HISTORY_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    let file = chat_history_file(user_id);
+    let next = read_chat_history(&file)?.replace(request.history, request.revision)?;
+    try_write_json(&file, &next).map_err(ChatHistoryError::Storage)?;
+    Ok(next.revision)
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(name: &str) -> Option<T> {
     serde_json::from_str(&fs::read_to_string(data_dir().join(name)).ok()?).ok()
 }
 
-/// Grava bancos, nomes/cores dos canais e cenas (o que o usuário personaliza).
-pub fn save_user_data(m: &MixerState) {
-    write_json(
-        "layout.json",
-        &Layout {
+#[derive(Serialize, Deserialize)]
+struct UserData {
+    layout: Layout,
+    scene_store: SceneStore,
+}
+
+/// Layout e cenas são substituídos juntos por uma única operação.
+pub fn save_user_data(m: &MixerState) -> io::Result<()> {
+    try_write_json("mixer.json", &UserData {
+        layout: Layout {
             banks: m.banks.clone(),
-            channels: m
-                .channels
-                .iter()
+            channels: m.channels.iter()
                 .map(|c| ChannelLabel { index: c.index, name: c.name.clone(), color: c.color })
                 .collect(),
         },
-    );
-    write_json(
-        "scenes.json",
-        &SceneStore { active_scene_id: m.active_scene_id.clone(), scenes: m.scenes.clone() },
-    );
+        scene_store: SceneStore { active_scene_id: m.active_scene_id.clone(), scenes: m.scenes.clone() },
+    })
 }
 
-/// Aplica o que foi gravado antes sobre o estado padrão; sem arquivo, mantém os padrões.
 pub fn apply_user_data(m: &mut MixerState) {
-    if let Some(layout) = read_json::<Layout>("layout.json") {
+    let (layout, scenes) = match read_json::<UserData>("mixer.json") {
+        Some(data) => (Some(data.layout), Some(data.scene_store)),
+        None => (read_json("layout.json"), read_json("scenes.json")),
+    };
+    if let Some(layout) = layout {
         m.banks = layout.banks;
         for l in layout.channels {
-            if let Some(ch) = m.channels.get_mut(l.index.saturating_sub(1)) {
+            if let Some(ch) = l.index.checked_sub(1).and_then(|index| m.channels.get_mut(index)) {
                 ch.name = l.name;
                 ch.color = l.color;
             }
         }
     }
-    if let Some(s) = read_json::<SceneStore>("scenes.json")
-        && !s.scenes.is_empty() {
-            m.active_scene_id = if s.scenes.iter().any(|x| x.id == s.active_scene_id) {
-                s.active_scene_id
-            } else {
-                s.scenes[0].id.clone()
-            };
-            m.scenes = s.scenes;
-        }
+    if let Some(s) = scenes
+        && !s.scenes.is_empty()
+    {
+        m.active_scene_id = if s.scenes.iter().any(|x| x.id == s.active_scene_id) {
+            s.active_scene_id
+        } else {
+            s.scenes[0].id.clone()
+        };
+        m.scenes = s.scenes;
+    }
+    restore_active_scene(m);
+}
+
+fn restore_active_scene(m: &mut MixerState) {
+    let active = m.scenes.iter()
+        .find(|scene| scene.id == m.active_scene_id)
+        .and_then(|scene| Some((scene.snapshot.clone()?, scene.scope.clone())));
+    if let Some((snapshot, scope)) = active {
+        m.apply_snapshot(&snapshot, &scope);
+    }
+    m.scene_dirty = m.compute_scene_dirty();
 }
 
 /// Preferências desta máquina (perfil Mixer/Receptor e comportamento do fone local).
@@ -194,19 +278,21 @@ pub fn apply_user_data(m: &mut MixerState) {
 pub struct MachineSettings {
     #[serde(default)]
     pub machine_profile: Option<MachineProfile>,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub local_monitor_follow_solo: bool,
-}
-
-fn default_true() -> bool {
-    true
+    #[serde(default)]
+    pub input_device: Option<String>,
+    #[serde(default)]
+    pub output_device: Option<String>,
 }
 
 impl Default for MachineSettings {
     fn default() -> Self {
         Self {
             machine_profile: None,
-            local_monitor_follow_solo: true,
+            local_monitor_follow_solo: false,
+            input_device: None,
+            output_device: None,
         }
     }
 }
@@ -215,12 +301,11 @@ pub fn load_machine_settings() -> MachineSettings {
     read_json("machine.json").unwrap_or_default()
 }
 
-pub fn save_machine_settings(settings: &MachineSettings) {
-    write_json("machine.json", settings);
+pub fn save_machine_settings(settings: &MachineSettings) -> io::Result<()> {
+    try_write_json("machine.json", settings)
 }
 
-/// Configuração do Laive Bridge, guardada para a ponte voltar sozinha depois de um reinício.
-/// Inclui o código de pareamento em texto: o arquivo fica na pasta do usuário.
+/// Configuração para a ponte voltar depois do reinício. O código é protegido pelo sistema.
 #[derive(Serialize, Deserialize)]
 pub struct BridgeFile {
     pub enabled: bool,
@@ -228,32 +313,44 @@ pub struct BridgeFile {
     pub config: crate::net_bridge::BridgeConfig,
 }
 
-fn bridge_path() -> PathBuf {
-    data_dir().join("bridge.json")
-}
-
 pub fn load_bridge() -> Option<BridgeFile> {
-    let mut file: BridgeFile = serde_json::from_str(&fs::read_to_string(bridge_path()).ok()?).ok()?;
-    // Código protegido que este usuário não consegue abrir (arquivo de outra conta ou máquina): ignora.
+    let mut file: BridgeFile = read_json("bridge.json")?;
+    let legacy = !crate::secret::is_protected(&file.config.code);
     file.config.code = crate::secret::unprotect(&file.config.code)?;
+    if legacy && let Err(error) = save_bridge(&file) {
+        warn!("Não foi possível migrar o código salvo do Bridge: {error}");
+    }
     Some(file)
 }
 
-pub fn save_bridge(file: &BridgeFile) {
-    let path = bridge_path();
-    let result = (|| -> std::io::Result<()> {
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        let mut on_disk = BridgeFile { enabled: file.enabled, config: file.config.clone() };
-        on_disk.config.code = crate::secret::protect(&file.config.code);
-        fs::write(&tmp, serde_json::to_string_pretty(&on_disk)?)?;
-        fs::rename(&tmp, &path)
-    })();
-    if let Err(e) = result {
-        warn!("Não foi possível gravar a configuração do Laive Bridge: {e}");
+pub fn disable_bridge() -> Result<(), String> {
+    if let Some(mut saved) = read_json::<BridgeFile>("bridge.json") {
+        saved.enabled = false;
+        try_write_json("bridge.json", &saved).map_err(|error| error.to_string())?;
     }
+    Ok(())
+}
+
+pub fn save_bridge(file: &BridgeFile) -> Result<(), String> {
+    let previous = read_json::<BridgeFile>("bridge.json").map(|saved| saved.config.code);
+    let existing = previous.as_deref().filter(|stored| {
+        crate::secret::is_protected(stored)
+            && crate::secret::unprotect(stored).as_deref() == Some(file.config.code.as_str())
+    });
+    let stored = match existing {
+        Some(stored) => stored.to_string(),
+        None => crate::secret::protect(&file.config.code)?,
+    };
+    let mut on_disk = BridgeFile { enabled: file.enabled, config: file.config.clone() };
+    on_disk.config.code = stored.clone();
+    if let Err(error) = try_write_json("bridge.json", &on_disk) {
+        if existing.is_none() { crate::secret::discard(&stored); }
+        return Err(error.to_string());
+    }
+    if let Some(previous) = previous.filter(|previous| previous != &stored) {
+        crate::secret::discard(&previous);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -284,7 +381,22 @@ mod tests {
         assert!(serde_json::from_str::<ChatHistory>("{}").is_ok());
 
         let too_many = ChatHistory { folders: vec![], chats: vec![SavedChat::default(); MAX_SAVED_CHATS + 1] };
-        assert!(save_chat_history(&too_many).is_err(), "acima do limite não grava");
+        assert!(matches!(
+            VersionedChatHistory::default().replace(too_many, None),
+            Err(ChatHistoryError::Limit)
+        ), "acima do limite não grava");
+    }
+
+    #[test]
+    fn restores_the_mix_of_the_active_saved_scene() {
+        let mut mixer = MixerState::default_church_setup();
+        mixer.channels[0].fader_db = -37.0;
+        let snapshot = mixer.capture_snapshot();
+        let active = mixer.scenes.iter_mut().find(|scene| scene.id == mixer.active_scene_id).unwrap();
+        active.snapshot = Some(snapshot);
+        mixer.channels[0].fader_db = 0.0;
+        restore_active_scene(&mut mixer);
+        assert_eq!(mixer.channels[0].fader_db, -37.0);
     }
 
     #[test]

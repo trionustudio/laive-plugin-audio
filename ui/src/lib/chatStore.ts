@@ -28,8 +28,7 @@ export interface ChatHistory {
 
 export const EMPTY_HISTORY: ChatHistory = { folders: [], chats: [] };
 
-/** crypto.randomUUID só existe em contexto seguro; o painel também abre por http na rede local. */
-export const newId = (): string => Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+export const newId = (): string => crypto.randomUUID();
 
 export function titleOf(text: string): string {
   const t = text.replace(/\s+/g, ' ').trim();
@@ -93,7 +92,8 @@ const MAX_CHATS = 500;
 /** Cabe no limite do servidor: descarta as conversas mais antigas (fora de pastas primeiro). */
 export function prune(h: ChatHistory): ChatHistory {
   let chats = h.chats;
-  const size = (list: SavedChat[]) => JSON.stringify({ folders: h.folders, chats: list }).length;
+  const encoder = new TextEncoder();
+  const size = (list: SavedChat[]) => encoder.encode(JSON.stringify({ folders: h.folders, chats: list })).byteLength;
   while (chats.length > 0 && (chats.length > MAX_CHATS || size(chats) > MAX_BYTES)) {
     const oldest = [...chats].sort((a, b) => (a.folderId ? 1 : 0) - (b.folderId ? 1 : 0) || a.updatedAt - b.updatedAt)[0];
     chats = chats.filter((c) => c !== oldest);
@@ -128,26 +128,37 @@ async function headers(getToken: GetToken): Promise<Record<string, string>> {
   return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
-/** null = o servidor não respondeu (a interface segue só em memória). */
-export async function loadHistory(getToken: GetToken): Promise<ChatHistory | null> {
+export interface HistorySnapshot {
+  history: ChatHistory;
+  revision: string | null;
+}
+
+export async function loadHistory(getToken: GetToken): Promise<HistorySnapshot | null> {
   try {
-    const res = await fetch('/api/copilot/history', { headers: await headers(getToken) });
-    return res.ok ? sanitize(await res.json()) : null;
+    const res = await fetch('/api/copilot/history', { cache: 'no-store', headers: await headers(getToken) });
+    if (!res.ok) return null;
+    const snapshot = await res.json();
+    if (snapshot.revision !== null && typeof snapshot.revision !== 'string') return null;
+    return { history: sanitize(snapshot), revision: snapshot.revision };
   } catch {
     return null;
   }
 }
 
-export async function saveHistory(getToken: GetToken, h: ChatHistory, keepalive = false): Promise<boolean> {
+type SaveResult = { status: 'saved'; revision: string } | { status: 'conflict' | 'failed' };
+
+export async function saveHistory(getToken: GetToken, snapshot: HistorySnapshot): Promise<SaveResult> {
   try {
     const res = await fetch('/api/copilot/history', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json', ...(await headers(getToken)) },
-      body: JSON.stringify(prune(h)),
-      keepalive,
+      body: JSON.stringify({ revision: snapshot.revision, ...prune(snapshot.history) }),
     });
-    return res.ok;
+    if (res.status === 409) return { status: 'conflict' };
+    if (!res.ok) return { status: 'failed' };
+    const { revision } = await res.json();
+    return typeof revision === 'string' ? { status: 'saved', revision } : { status: 'failed' };
   } catch {
-    return false;
+    return { status: 'failed' };
   }
 }

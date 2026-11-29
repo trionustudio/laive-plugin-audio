@@ -9,6 +9,8 @@ interface UseLaiveSocketResult {
   /** true só depois que o servidor aceitou a conexão e mandou o estado inicial. */
   connected: boolean;
   error: string | null;
+  commandError: string | null;
+  dismissCommandError: () => void;
   sendCommand: (cmd: ClientCommand) => void;
 }
 
@@ -26,6 +28,8 @@ export function useLaiveSocket({ getToken, onUnauthorized }: Options): UseLaiveS
   const [hostInfo, setHostInfo] = useState<HostInfo | null>(null);
   const [connected, setConnected] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [commandError, setCommandError] = useState<string | null>(null);
+  const dismissCommandError = useCallback(() => setCommandError(null), []);
   const wsRef = useRef<WebSocket | null>(null);
   const readyRef = useRef(false);
   const authRef = useRef({ getToken, onUnauthorized });
@@ -60,17 +64,23 @@ export function useLaiveSocket({ getToken, onUnauthorized }: Options): UseLaiveS
       wsRef.current = socket;
       readyRef.current = false;
 
-      socket.onopen = () => {
-        // Com login ligado, a 1ª mensagem é o token; o servidor só responde depois de validar.
+      const sendToken = (renewal: boolean) => {
         void authRef.current
           .getToken()
           .then((token) => {
             if (token && socket.readyState === WebSocket.OPEN) {
               socket.send(JSON.stringify({ type: 'auth', token }));
+            } else if (renewal) {
+              socket.close();
             }
           })
-          .catch(() => setError('Não foi possível obter o token de acesso.'));
+          .catch(() => {
+            setError('Não foi possível obter o token de acesso.');
+            socket.close();
+          });
       };
+
+      socket.onopen = () => sendToken(false);
 
       socket.onmessage = (event: MessageEvent<string>) => {
         try {
@@ -85,11 +95,25 @@ export function useLaiveSocket({ getToken, onUnauthorized }: Options): UseLaiveS
           } else if (payload.type === 'alerts') {
             setAlerts(payload.alerts);
           } else if (payload.type === 'error') {
-            setError(payload.message);
+            if (payload.message === 'session_expired') {
+              readyRef.current = false;
+              setConnected(false);
+              sendToken(true);
+              return;
+            }
+            if (payload.message === 'session_renewed') {
+              readyRef.current = true;
+              setConnected(true);
+              setError(null);
+              return;
+            }
             if (payload.message === 'unauthorized') {
-              disposed = true; // não adianta reconectar com o mesmo token
+              setError(payload.message);
+              disposed = true;
               socket.close();
               authRef.current.onUnauthorized();
+            } else {
+              setCommandError(payload.message);
             }
           }
         } catch {
@@ -128,5 +152,5 @@ export function useLaiveSocket({ getToken, onUnauthorized }: Options): UseLaiveS
     }
   }, []);
 
-  return { mixer, meters, alerts, hostInfo, connected, error, sendCommand };
+  return { mixer, meters, alerts, hostInfo, connected, error, commandError, dismissCommandError, sendCommand };
 }

@@ -11,7 +11,7 @@ Aplicativo desktop nativo para Windows (`#![windows_subsystem = "windows"]`) que
 ## Comportamento (`src/main.rs`)
 
 1. **Inicialização Automática do Backend (`ensure_server`):**
-   - Verifica via TCP se `127.0.0.1:7320` já está respondendo.
+   - Verifica em `/api/info` a identidade e a versão do contrato do motor em `127.0.0.1:7320`.
    - Caso contrário, inicia `laive-server.exe` localizado na mesma pasta do executável com a flag `CREATE_NO_WINDOW` (`0x0800_0000`) para não abrir janela de terminal, aguardando até 8 segundos pela disponibilidade da porta.
 2. **Ponte IPC para Controles de Janela:**
    - Expõe comandos via `with_ipc_handler` para o componente `WindowControls` da UI:
@@ -19,4 +19,4 @@ Aplicativo desktop nativo para Windows (`#![windows_subsystem = "windows"]`) que
      - `"min"` → `window.set_minimized(true)`
      - `"max"` → alterna `window.set_maximized(...)`
      - `"close"` → encerra o loop de eventos e fecha a janela.
-3. **Carregamento da UI:** abre `http://localhost:7320`, mantendo o mesmo código React/TypeScript servido também aos navegadores móveis na rede local.
+3. **Carregamento da UI:** abre o painel local após a verificação do motor. A configuração remota HTTPS usa o navegador do sistema para o login.

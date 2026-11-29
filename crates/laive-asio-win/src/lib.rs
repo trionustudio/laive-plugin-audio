@@ -8,19 +8,24 @@
 use std::ffi::{c_void, CString};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows_sys::core::{GUID, HRESULT};
 use windows_sys::Win32::Foundation::{
     CloseHandle, CLASS_E_CLASSNOTAVAILABLE, E_NOINTERFACE, E_POINTER, HANDLE, HMODULE,
-    S_FALSE, S_OK,
+    S_FALSE, S_OK, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameA;
 use windows_sys::Win32::System::Memory::{
-    MapViewOfFile, OpenFileMappingA, UnmapViewOfFile, FILE_MAP_ALL_ACCESS,
+    MapViewOfFile, OpenFileMappingA, UnmapViewOfFile, FILE_MAP_WRITE,
     MEMORY_MAPPED_VIEW_ADDRESS,
+};
+use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows_sys::Win32::System::Threading::{
+    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateWaitableTimerExW,
+    SetWaitableTimer, WaitForSingleObject, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
 };
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyA, RegDeleteTreeA, RegSetValueExA, HKEY, HKEY_CLASSES_ROOT,
@@ -51,10 +56,22 @@ const IID_ICLASSFACTORY: GUID = GUID {
 };
 
 const ASE_OK: i32 = 0;
-const ASE_SUCCESS: i32 = 0x3f4847a0;
+const ASE_NOT_PRESENT: i32 = -1000;
+const ASE_HW_MALFUNCTION: i32 = -999;
 const ASE_INVALID_PARAMETER: i32 = -998;
+const ASE_INVALID_MODE: i32 = -997;
+const ASE_SAMPLE_POSITION_NOT_ADVANCING: i32 = -996;
+const ASE_NO_CLOCK: i32 = -995;
 const ASIO_ST_FLOAT32_LSB: i32 = 19;
+const LAIVE_SAMPLE_RATE: u32 = 48_000;
+const PRODUCER_BLOCK_FRAMES: usize = (LAIVE_SAMPLE_RATE / 50) as usize;
+const LAIVE_SHM_MAGIC: u32 = 0x4C41_5645;
+const LAIVE_SHM_VERSION: u32 = 1;
 const LAIVE_RING_FRAMES: usize = 4096;
+const MIN_BUFFER_FRAMES: i32 = 128;
+const MAX_BUFFER_FRAMES: i32 = 1024;
+const DEFAULT_BUFFER_FRAMES: i32 = 256;
+const BUFFER_GRANULARITY: i32 = 64;
 const LAIVE_CHANNELS: usize = 2;
 
 static mut DLL_HMODULE: HMODULE = null_mut();
@@ -62,13 +79,23 @@ static DLL_REF_COUNT: AtomicU32 = AtomicU32::new(0);
 
 #[repr(C)]
 struct LaiveSharedAudioRing {
-    magic: u32,
-    version: u32,
-    sample_rate: u32,
-    channels: u32,
+    magic: AtomicU32,
+    version: AtomicU32,
+    sample_rate: AtomicU32,
+    channels: AtomicU32,
     write_index: AtomicU32,
     read_index: AtomicU32,
-    interleaved_pcm: [f32; LAIVE_RING_FRAMES * LAIVE_CHANNELS],
+    interleaved_pcm: [AtomicU32; LAIVE_RING_FRAMES * LAIVE_CHANNELS],
+}
+
+impl LaiveSharedAudioRing {
+    fn compatible(&self) -> bool {
+        self.magic.load(Ordering::Acquire) == LAIVE_SHM_MAGIC
+            && self.version.load(Ordering::Relaxed) == LAIVE_SHM_VERSION
+            && self.sample_rate.load(Ordering::Relaxed) == LAIVE_SAMPLE_RATE
+            && self.channels.load(Ordering::Relaxed) == LAIVE_CHANNELS as u32
+    }
+
 }
 
 #[repr(C)]
@@ -149,13 +176,13 @@ struct IAsioVtbl {
 struct LaiveAsioObject {
     vtbl: *const IAsioVtbl,
     ref_count: AtomicU32,
-    sample_rate: f64,
     buffer_size: usize,
+    active_inputs: u8,
     in_bufs: [Vec<f32>; 4], // 2 canais x double-buffer
     cb_switch: Option<unsafe extern "C" fn(i32, i32)>,
     running: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
-    sample_pos: u64,
+    clock_report: Arc<Mutex<(u64, u64)>>,
 }
 
 static ASIO_VTBL: IAsioVtbl = IAsioVtbl {
@@ -280,10 +307,10 @@ unsafe extern "C" fn asio_get_latencies(
     let bs = unsafe { (*this).buffer_size as i32 };
     unsafe {
         if !in_lat.is_null() {
-            *in_lat = bs;
+            *in_lat = PRODUCER_BLOCK_FRAMES as i32 + bs;
         }
         if !out_lat.is_null() {
-            *out_lat = bs;
+            *out_lat = 0;
         }
     }
     ASE_OK
@@ -297,32 +324,32 @@ unsafe extern "C" fn asio_get_buffer_size(
     gran: *mut i32,
 ) -> i32 {
     unsafe {
-        if !min_s.is_null() { *min_s = 128; }
-        if !max_s.is_null() { *max_s = 1024; }
-        if !pref_s.is_null() { *pref_s = 256; }
-        if !gran.is_null() { *gran = 64; }
+        if !min_s.is_null() { *min_s = MIN_BUFFER_FRAMES; }
+        if !max_s.is_null() { *max_s = MAX_BUFFER_FRAMES; }
+        if !pref_s.is_null() { *pref_s = DEFAULT_BUFFER_FRAMES; }
+        if !gran.is_null() { *gran = BUFFER_GRANULARITY; }
     }
     ASE_OK
 }
 
 unsafe extern "C" fn asio_can_sample_rate(_this: *mut LaiveAsioObject, sr: f64) -> i32 {
-    if (sr - 48000.0).abs() < 1.0 || (sr - 44100.0).abs() < 1.0 {
+    if sr == f64::from(LAIVE_SAMPLE_RATE) {
         ASE_OK
     } else {
-        ASE_INVALID_PARAMETER
+        ASE_NO_CLOCK
     }
 }
 
-unsafe extern "C" fn asio_get_sample_rate(this: *mut LaiveAsioObject, sr: *mut f64) -> i32 {
-    if !sr.is_null() {
-        unsafe { *sr = (*this).sample_rate; }
+unsafe extern "C" fn asio_get_sample_rate(_this: *mut LaiveAsioObject, sr: *mut f64) -> i32 {
+    if sr.is_null() {
+        return ASE_INVALID_PARAMETER;
     }
+    unsafe { *sr = f64::from(LAIVE_SAMPLE_RATE) };
     ASE_OK
 }
 
 unsafe extern "C" fn asio_set_sample_rate(this: *mut LaiveAsioObject, sr: f64) -> i32 {
-    unsafe { (*this).sample_rate = sr; }
-    ASE_OK
+    unsafe { asio_can_sample_rate(this, sr) }
 }
 
 unsafe extern "C" fn asio_get_clock_sources(
@@ -346,8 +373,8 @@ unsafe extern "C" fn asio_get_clock_sources(
     ASE_OK
 }
 
-unsafe extern "C" fn asio_set_clock_source(_this: *mut LaiveAsioObject, _index: i32) -> i32 {
-    ASE_OK
+unsafe extern "C" fn asio_set_clock_source(_this: *mut LaiveAsioObject, index: i32) -> i32 {
+    if index == 0 { ASE_OK } else { ASE_INVALID_PARAMETER }
 }
 
 unsafe extern "C" fn asio_get_sample_position(
@@ -355,29 +382,39 @@ unsafe extern "C" fn asio_get_sample_position(
     pos: *mut AsioSamples,
     ts: *mut AsioTimeStamp,
 ) -> i32 {
-    let p = unsafe { (*this).sample_pos };
+    if pos.is_null() || ts.is_null() {
+        return ASE_INVALID_PARAMETER;
+    }
+    let object = unsafe { &*this };
+    if !object.running.load(Ordering::Acquire) {
+        return ASE_SAMPLE_POSITION_NOT_ADVANCING;
+    }
+    let Ok(report) = object.clock_report.lock() else {
+        return ASE_HW_MALFUNCTION;
+    };
+    let (samples, nanos) = *report;
     unsafe {
-        if !pos.is_null() {
-            (*pos).hi = (p >> 32) as u32;
-            (*pos).lo = (p & 0xFFFF_FFFF) as u32;
-        }
-        if !ts.is_null() {
-            (*ts).hi = 0;
-            (*ts).lo = 0;
-        }
+        (*pos).hi = (samples >> 32) as u32;
+        (*pos).lo = samples as u32;
+        (*ts).hi = (nanos >> 32) as u32;
+        (*ts).lo = nanos as u32;
     }
     ASE_OK
 }
 
 unsafe extern "C" fn asio_get_channel_info(
-    _this: *mut LaiveAsioObject,
+    this: *mut LaiveAsioObject,
     info: *mut AsioChannelInfo,
 ) -> i32 {
     if info.is_null() {
         return ASE_INVALID_PARAMETER;
     }
     unsafe {
-        (*info).is_active = 1;
+        let channel = (*info).channel;
+        if (*info).is_input == 0 || !(0..LAIVE_CHANNELS as i32).contains(&channel) {
+            return ASE_INVALID_PARAMETER;
+        }
+        (*info).is_active = i32::from(((*this).active_inputs & (1 << channel)) != 0);
         (*info).channel_group = 0;
         (*info).sample_type = ASIO_ST_FLOAT32_LSB;
         let label = if (*info).channel == 0 {
@@ -397,25 +434,70 @@ unsafe extern "C" fn asio_create_buffers(
     buffer_size: i32,
     callbacks: *const AsioCallbacks,
 ) -> i32 {
-    if buffer_infos.is_null() || callbacks.is_null() || buffer_size <= 0 {
+    if buffer_infos.is_null() || callbacks.is_null()
+        || !(1..=LAIVE_CHANNELS as i32).contains(&num_channels)
+        || !(MIN_BUFFER_FRAMES..=MAX_BUFFER_FRAMES).contains(&buffer_size)
+        || buffer_size % BUFFER_GRANULARITY != 0
+    {
         return ASE_INVALID_PARAMETER;
     }
     let obj = unsafe { &mut *this };
-    obj.buffer_size = buffer_size as usize;
-    obj.cb_switch = unsafe { (*callbacks).buffer_switch };
+    if obj.running.load(Ordering::Acquire) {
+        return ASE_INVALID_MODE;
+    }
+    let Some(callback) = (unsafe { (*callbacks).buffer_switch }) else {
+        return ASE_INVALID_PARAMETER;
+    };
+    let requested = unsafe { std::slice::from_raw_parts_mut(buffer_infos, num_channels as usize) };
+    let mut active_inputs = 0;
+    for info in &*requested {
+        if info.is_input == 0 || !(0..LAIVE_CHANNELS as i32).contains(&info.channel_num) {
+            return ASE_INVALID_PARAMETER;
+        }
+        let channel_bit = 1 << info.channel_num;
+        if active_inputs & channel_bit != 0 {
+            return ASE_INVALID_PARAMETER;
+        }
+        active_inputs |= channel_bit;
+    }
 
+    obj.buffer_size = buffer_size as usize;
+    obj.cb_switch = Some(callback);
+    obj.active_inputs = active_inputs;
     for buf in &mut obj.in_bufs {
         buf.clear();
         buf.resize(obj.buffer_size, 0.0);
     }
-
-    for i in 0..(num_channels.min(2) as usize) {
-        let info = unsafe { &mut *buffer_infos.add(i) };
-        info.buffers[0] = obj.in_bufs[i * 2].as_mut_ptr() as *mut c_void;
-        info.buffers[1] = obj.in_bufs[i * 2 + 1].as_mut_ptr() as *mut c_void;
+    for info in requested {
+        let first = info.channel_num as usize * 2;
+        info.buffers[0] = obj.in_bufs[first].as_mut_ptr().cast();
+        info.buffers[1] = obj.in_bufs[first + 1].as_mut_ptr().cast();
     }
-
     ASE_OK
+}
+
+fn wait_until(deadline: Instant, timer: HANDLE) {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return;
+    }
+    if !timer.is_null() {
+        let due = -(remaining.as_nanos().div_ceil(100) as i64);
+        if unsafe { SetWaitableTimer(timer, &due, 0, None, null(), 0) } != 0
+            && unsafe { WaitForSingleObject(timer, 100) } == WAIT_OBJECT_0
+        {
+            return;
+        }
+    }
+    thread::sleep(deadline.saturating_duration_since(Instant::now()));
+}
+
+fn performance_time_ns(frequency: i64) -> u64 {
+    let mut ticks = 0;
+    if frequency <= 0 || unsafe { QueryPerformanceCounter(&mut ticks) } == 0 {
+        return 0;
+    }
+    ((ticks as u128 * 1_000_000_000) / frequency as u128) as u64
 }
 
 unsafe extern "C" fn asio_start(this: *mut LaiveAsioObject) -> i32 {
@@ -423,42 +505,72 @@ unsafe extern "C" fn asio_start(this: *mut LaiveAsioObject) -> i32 {
     if obj.running.load(Ordering::Acquire) {
         return ASE_OK;
     }
-    obj.running.store(true, Ordering::Release);
+    let Some(callback) = obj.cb_switch else {
+        return ASE_INVALID_MODE;
+    };
 
     let running = obj.running.clone();
-    let cb = obj.cb_switch;
+    let clock_report = obj.clock_report.clone();
+    if let Ok(mut report) = clock_report.lock() {
+        *report = (0, 0);
+    }
     let bs = obj.buffer_size;
-    let sr = obj.sample_rate;
-    let ptrs = [
-        obj.in_bufs[0].as_mut_ptr() as usize,
-        obj.in_bufs[1].as_mut_ptr() as usize,
-        obj.in_bufs[2].as_mut_ptr() as usize,
-        obj.in_bufs[3].as_mut_ptr() as usize,
-    ];
-
-    obj.worker = Some(thread::spawn(move || {
-        let sleep_us = ((bs as f64 / sr) * 1_000_000.0).max(1000.0) as u64;
-        let name = CString::new("Local\\LaiveAudioShmV1").unwrap();
+    let ptrs: [usize; 4] = std::array::from_fn(|idx| obj.in_bufs[idx].as_mut_ptr() as usize);
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(0);
+    obj.running.store(true, Ordering::Release);
+    let worker = thread::Builder::new().name("laive-asio".into()).spawn(move || {
+        if ready_rx.recv().is_err() {
+            return;
+        }
+        let timer = unsafe {
+            CreateWaitableTimerExW(null(), null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS)
+        };
+        let mut task_index = 0;
+        let multimedia_task = unsafe {
+            AvSetMmThreadCharacteristicsW(windows_sys::w!("Pro Audio"), &mut task_index)
+        };
+        let mut frequency = 0;
+        unsafe { QueryPerformanceFrequency(&mut frequency) };
+        let block_period = Duration::from_secs_f64(bs as f64 / f64::from(LAIVE_SAMPLE_RATE));
+        let prefill = PRODUCER_BLOCK_FRAMES + bs;
+        let mut deadline = Instant::now();
+        let mut next_open_attempt = deadline;
+        let mut sample_position = 0;
         let mut handle: HANDLE = null_mut();
         let mut ring_ptr: *mut LaiveSharedAudioRing = null_mut();
         let mut local_read: u32 = 0;
+        let mut primed = false;
         let mut db_idx: usize = 0;
 
         while running.load(Ordering::Acquire) {
-            if ring_ptr.is_null() {
+            if let Some(ring) = unsafe { ring_ptr.as_ref() }
+                && !ring.compatible()
+            {
                 unsafe {
-                    handle = OpenFileMappingA(FILE_MAP_ALL_ACCESS, 0, name.as_ptr() as *const u8);
+                    UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: ring_ptr.cast() });
+                    CloseHandle(handle);
+                }
+                ring_ptr = null_mut();
+                handle = null_mut();
+                primed = false;
+            }
+            if ring_ptr.is_null() && Instant::now() >= next_open_attempt {
+                next_open_attempt = Instant::now() + Duration::from_millis(100);
+                unsafe {
+                    handle = OpenFileMappingA(FILE_MAP_WRITE, 0, cr"Local\LaiveAudioShmV1".as_ptr().cast());
                     if !handle.is_null() {
-                        let view = MapViewOfFile(
-                            handle,
-                            FILE_MAP_ALL_ACCESS,
-                            0,
-                            0,
-                            std::mem::size_of::<LaiveSharedAudioRing>(),
-                        );
-                        if !view.Value.is_null() {
-                            ring_ptr = view.Value as *mut LaiveSharedAudioRing;
-                            local_read = (*ring_ptr).write_index.load(Ordering::Acquire);
+                        let view = MapViewOfFile(handle, FILE_MAP_WRITE, 0, 0,
+                            std::mem::size_of::<LaiveSharedAudioRing>());
+                        let ring = view.Value.cast::<LaiveSharedAudioRing>();
+                        if ring.as_ref().is_some_and(LaiveSharedAudioRing::compatible) {
+                            ring_ptr = ring;
+                            local_read = (*ring).write_index.load(Ordering::Acquire);
+                        } else {
+                            if !ring.is_null() {
+                                UnmapViewOfFile(view);
+                            }
+                            CloseHandle(handle);
+                            handle = null_mut();
                         }
                     }
                 }
@@ -466,69 +578,108 @@ unsafe extern "C" fn asio_start(this: *mut LaiveAsioObject) -> i32 {
 
             let l_out = unsafe { std::slice::from_raw_parts_mut(ptrs[db_idx] as *mut f32, bs) };
             let r_out = unsafe { std::slice::from_raw_parts_mut(ptrs[2 + db_idx] as *mut f32, bs) };
-
-            if !ring_ptr.is_null() {
-                unsafe {
-                    let ring = &*ring_ptr;
-                    let w = ring.write_index.load(Ordering::Acquire);
-                    let mut avail = w.wrapping_sub(local_read) as usize;
-                    // O escritor deu a volta no anel (ou o índice ficou inválido): os dados atrasados já
-                    // foram sobrescritos. Pula para uma posição segura em vez de tocar áudio embaralhado.
-                    if avail + bs > LAIVE_RING_FRAMES {
-                        local_read = w.wrapping_sub((LAIVE_RING_FRAMES / 2) as u32);
-                        avail = LAIVE_RING_FRAMES / 2;
-                    }
-                    if avail >= bs {
-                        for i in 0..bs {
-                            let slot = ((local_read as usize) % LAIVE_RING_FRAMES) * LAIVE_CHANNELS;
-                            l_out[i] = ring.interleaved_pcm[slot];
-                            r_out[i] = ring.interleaved_pcm[slot + 1];
-                            local_read = local_read.wrapping_add(1);
-                        }
-                        // Publica a posição de leitura: o Laive Bridge (destino) usa para medir o
-                        // tamanho do buffer e manter a memória compartilhada no nível certo.
-                        ring.read_index.store(local_read, Ordering::Release);
-                    } else {
-                        l_out.fill(0.0);
-                        r_out.fill(0.0);
-                    }
+            if let Some(ring) = unsafe { ring_ptr.as_ref() } {
+                let w = ring.write_index.load(Ordering::Acquire);
+                let mut available = w.wrapping_sub(local_read) as usize;
+                // Uma volta no anel ou reinício do host invalida a posição anterior.
+                if available > LAIVE_RING_FRAMES {
+                    local_read = w;
+                    available = 0;
+                    primed = false;
+                } else if available > LAIVE_RING_FRAMES - PRODUCER_BLOCK_FRAMES {
+                    local_read = w.wrapping_sub(prefill as u32);
+                    available = prefill;
                 }
-            } else {
+                if available < bs {
+                    primed = false;
+                }
+                primed |= available >= prefill;
+                if primed {
+                    let first = local_read;
+                    for (offset, (l, r)) in l_out.iter_mut().zip(&mut *r_out).enumerate() {
+                        let slot = first.wrapping_add(offset as u32) as usize % LAIVE_RING_FRAMES * 2;
+                        *l = f32::from_bits(ring.interleaved_pcm[slot].load(Ordering::Relaxed));
+                        *r = f32::from_bits(ring.interleaved_pcm[slot + 1].load(Ordering::Relaxed));
+                    }
+                    local_read = local_read.wrapping_add(bs as u32);
+                    ring.read_index.store(local_read, Ordering::Release);
+                }
+            }
+            if !primed {
                 l_out.fill(0.0);
                 r_out.fill(0.0);
             }
 
-            if let Some(switch_fn) = cb {
-                unsafe { switch_fn(db_idx as i32, 1) };
+            if let Ok(mut report) = clock_report.lock() {
+                *report = (sample_position, performance_time_ns(frequency));
             }
+            unsafe { callback(db_idx as i32, 1) };
             db_idx ^= 1;
-            thread::sleep(Duration::from_micros(sleep_us));
+
+            // Desconta do intervalo o tempo gasto no callback e não dispara callbacks em rajada.
+            deadline += block_period;
+            sample_position += bs as u64;
+            let now = Instant::now();
+            if deadline < now {
+                let missed = (now.duration_since(deadline).as_nanos() / block_period.as_nanos() + 1) as u64;
+                deadline += Duration::from_nanos(block_period.as_nanos() as u64 * missed);
+                sample_position += bs as u64 * missed;
+            }
+            wait_until(deadline, timer);
         }
 
-        if !ring_ptr.is_null() {
-            unsafe {
-                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
-                    Value: ring_ptr as *mut c_void,
-                });
+        unsafe {
+            if !ring_ptr.is_null() {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: ring_ptr.cast() });
                 CloseHandle(handle);
             }
+            if !timer.is_null() {
+                CloseHandle(timer);
+            }
+            if !multimedia_task.is_null() {
+                AvRevertMmThreadCharacteristics(multimedia_task);
+            }
         }
-    }));
+    });
 
-    ASE_OK
+    match worker {
+        Ok(worker) => {
+            obj.worker = Some(worker);
+            // O primeiro callback pode consultar o objeto assim que a thread sair da espera.
+            let _ = ready_tx.send(());
+            ASE_OK
+        }
+        Err(_) => {
+            obj.running.store(false, Ordering::Release);
+            ASE_HW_MALFUNCTION
+        }
+    }
 }
 
 unsafe extern "C" fn asio_stop(this: *mut LaiveAsioObject) -> i32 {
-    let obj = unsafe { &mut *this };
-    obj.running.store(false, Ordering::Release);
-    if let Some(h) = obj.worker.take() {
-        let _ = h.join();
+    let worker = {
+        let obj = unsafe { &mut *this };
+        if obj.worker.as_ref().is_some_and(|worker| worker.thread().id() == thread::current().id()) {
+            return ASE_INVALID_MODE;
+        }
+        obj.running.store(false, Ordering::Release);
+        obj.worker.take()
+    };
+    if let Some(worker) = worker {
+        let _ = worker.join();
     }
     ASE_OK
 }
 
 unsafe extern "C" fn asio_dispose_buffers(this: *mut LaiveAsioObject) -> i32 {
-    unsafe { asio_stop(this) }
+    let status = unsafe { asio_stop(this) };
+    if status == ASE_OK {
+        let obj = unsafe { &mut *this };
+        obj.cb_switch = None;
+        obj.active_inputs = 0;
+        obj.in_bufs.iter_mut().for_each(Vec::clear);
+    }
+    status
 }
 
 unsafe extern "C" fn asio_control_panel(_this: *mut LaiveAsioObject) -> i32 {
@@ -536,11 +687,11 @@ unsafe extern "C" fn asio_control_panel(_this: *mut LaiveAsioObject) -> i32 {
 }
 
 unsafe extern "C" fn asio_future(_this: *mut LaiveAsioObject, _sel: i32, _opt: *mut c_void) -> i32 {
-    ASE_SUCCESS
+    ASE_INVALID_PARAMETER
 }
 
 unsafe extern "C" fn asio_output_ready(_this: *mut LaiveAsioObject) -> i32 {
-    ASE_OK
+    ASE_NOT_PRESENT
 }
 
 // ---------------- COM ClassFactory & Exports ----------------
@@ -598,13 +749,13 @@ unsafe extern "system" fn cf_create_instance(
     let obj = Box::into_raw(Box::new(LaiveAsioObject {
         vtbl: &ASIO_VTBL,
         ref_count: AtomicU32::new(1),
-        sample_rate: 48000.0,
-        buffer_size: 256,
+        buffer_size: DEFAULT_BUFFER_FRAMES as usize,
+        active_inputs: 0,
         in_bufs: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
         cb_switch: None,
         running: Arc::new(AtomicBool::new(false)),
         worker: None,
-        sample_pos: 0,
+        clock_report: Arc::new(Mutex::new((0, 0))),
     }));
     DLL_REF_COUNT.fetch_add(1, Ordering::AcqRel);
     let hr = unsafe { asio_query_interface(obj, riid, ppv) };
@@ -701,4 +852,58 @@ pub unsafe extern "system" fn DllUnregisterServer() -> HRESULT {
         unsafe { RegDeleteTreeA(HKEY_LOCAL_MACHINE, k.as_ptr() as *const u8); }
     }
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe extern "C" fn ignore_switch(_index: i32, _direct: i32) {}
+
+    fn with_driver(test: impl FnOnce(*mut LaiveAsioObject)) {
+        let mut driver = null_mut();
+        unsafe {
+            assert_eq!(
+                cf_create_instance(null_mut(), null_mut(), &CLSID_LAIVE_ASIO, &mut driver),
+                S_OK
+            );
+        }
+        let driver = driver.cast();
+        test(driver);
+        unsafe { asio_release(driver) };
+    }
+
+    #[test]
+    fn only_the_shared_pcm_rate_is_accepted() {
+        with_driver(|obj| unsafe {
+            let mut rate = 0.0;
+            assert_eq!(asio_get_sample_rate(obj, &mut rate), ASE_OK);
+            assert_eq!(rate, 48_000.0);
+            assert_eq!(asio_can_sample_rate(obj, 48_000.0), ASE_OK);
+            assert_ne!(asio_can_sample_rate(obj, 44_100.0), ASE_OK);
+            assert_ne!(asio_set_sample_rate(obj, 44_100.0), ASE_OK);
+            assert_eq!(asio_get_sample_rate(obj, &mut rate), ASE_OK);
+            assert_eq!(rate, 48_000.0);
+        });
+    }
+
+    #[test]
+    fn right_channel_uses_right_buffers_even_when_requested_first() {
+        with_driver(|obj| unsafe {
+            let callbacks = AsioCallbacks {
+                buffer_switch: Some(ignore_switch),
+                sample_rate_did_change: None,
+                asio_message: None,
+                buffer_switch_time_info: None,
+            };
+            let mut requested = AsioBufferInfo {
+                is_input: 1,
+                channel_num: 1,
+                buffers: [null_mut(); 2],
+            };
+            assert_eq!(asio_create_buffers(obj, &mut requested, 1, 128, &callbacks), ASE_OK);
+            assert_eq!(requested.buffers[0], (*obj).in_bufs[2].as_mut_ptr().cast());
+            assert_eq!(requested.buffers[1], (*obj).in_bufs[3].as_mut_ptr().cast());
+        });
+    }
 }

@@ -1,6 +1,5 @@
 # Rust
 /target
-Cargo.lock
 
 # Node / UI
 ui/node_modules
@@ -13,9 +12,11 @@ drivers/**/*.driver
 drivers/**/*.dll
 drivers/**/*.pdb
 
-# Installer staging (keeps dist/*.exe and dist/*.pkg tracked)
-dist/stage
-dist/macos-stage
+# Installer build outputs
+/dist/stage/
+/dist/macos-stage/
+/dist/windows/
+/dist/macos/
 
 # OS / IDE
 .DS_Store

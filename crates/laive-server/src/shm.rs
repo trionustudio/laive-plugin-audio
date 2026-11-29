@@ -1,113 +1,118 @@
+#[cfg(any(windows, unix))]
 use std::sync::atomic::{AtomicU32, Ordering};
 
+#[cfg(any(windows, unix))]
+use laive_core::model::SAMPLE_RATE_HZ;
+
+#[cfg(any(windows, unix))]
 pub const LAIVE_SHM_MAGIC: u32 = 0x4C41_5645; // "LAVE"
+#[cfg(any(windows, unix))]
 pub const LAIVE_SHM_VERSION: u32 = 1;
 pub const LAIVE_RING_FRAMES: usize = 4096;
 pub const LAIVE_CHANNELS: usize = 2;
+#[cfg(unix)]
+const POSIX_SHM_NAME: &std::ffi::CStr = c"/laive_audio_v1";
 
+#[cfg(any(windows, unix))]
 #[repr(C)]
 pub struct LaiveSharedAudioRing {
-    pub magic: u32,
-    pub version: u32,
-    pub sample_rate: u32,
-    pub channels: u32,
-    pub write_index: AtomicU32,
-    pub read_index: AtomicU32,
-    pub interleaved_pcm: [f32; LAIVE_RING_FRAMES * LAIVE_CHANNELS],
+    magic: AtomicU32,
+    version: AtomicU32,
+    sample_rate: AtomicU32,
+    channels: AtomicU32,
+    write_index: AtomicU32,
+    read_index: AtomicU32,
+    // Bits de IEEE 754. O acesso atômico protege leituras durante voltas no anel.
+    interleaved_pcm: [AtomicU32; LAIVE_RING_FRAMES * LAIVE_CHANNELS],
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 pub struct ShmAudioWriter {
-    _handle: windows_sys::Win32::Foundation::HANDLE,
+    #[cfg(windows)]
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    #[cfg(unix)]
+    fd: libc::c_int,
     ptr: *mut LaiveSharedAudioRing,
 }
 
-#[cfg(windows)]
+// O produtor transfere a posse entre o motor local e a ponte. Só um produz por vez.
+#[cfg(any(windows, unix))]
 unsafe impl Send for ShmAudioWriter {}
+
+#[cfg(any(windows, unix))]
+impl ShmAudioWriter {
+    fn initialize_ring(&self) {
+        let ring = unsafe { &*self.ptr };
+        ring.magic.store(0, Ordering::Release);
+        ring.version.store(LAIVE_SHM_VERSION, Ordering::Relaxed);
+        ring.sample_rate.store(SAMPLE_RATE_HZ, Ordering::Relaxed);
+        ring.channels.store(LAIVE_CHANNELS as u32, Ordering::Relaxed);
+        // Mantém uma posição já publicada depois de reinícios, sem reproduzir
+        // PCM anterior. Um leitor conectado volta a encher o próprio buffer.
+        for sample in &ring.interleaved_pcm {
+            sample.store(0, Ordering::Relaxed);
+        }
+        ring.magic.store(LAIVE_SHM_MAGIC, Ordering::Release);
+    }
+
+    fn write_frames(&mut self, frames: impl IntoIterator<Item = (f32, f32)>) {
+        let ring = unsafe { &*self.ptr };
+        let mut w = ring.write_index.load(Ordering::Relaxed);
+        for (left, right) in frames {
+            let slot = (w as usize % LAIVE_RING_FRAMES) * LAIVE_CHANNELS;
+            ring.interleaved_pcm[slot].store(left.to_bits(), Ordering::Relaxed);
+            ring.interleaved_pcm[slot + 1].store(right.to_bits(), Ordering::Relaxed);
+            w = w.wrapping_add(1);
+        }
+        ring.write_index.store(w, Ordering::Release);
+    }
+
+    /// PCM em pares L/R a 48 kHz.
+    pub fn push_interleaved(&mut self, pcm: &[f32]) {
+        self.write_frames(pcm.as_chunks::<LAIVE_CHANNELS>().0.iter().map(|&[left, right]| (left, right)));
+    }
+
+    pub fn push_stereo(&mut self, left: &[f32], right: &[f32]) {
+        self.write_frames(left.iter().copied().zip(right.iter().copied()));
+    }
+
+    /// O driver publica o índice de leitura a cada bloco consumido.
+    pub fn indices(&self) -> (u32, u32) {
+        let ring = unsafe { &*self.ptr };
+        (ring.write_index.load(Ordering::Acquire), ring.read_index.load(Ordering::Acquire))
+    }
+}
 
 #[cfg(windows)]
 impl ShmAudioWriter {
     pub fn open_or_create(sample_rate: u32) -> Option<Self> {
-        use std::ffi::CString;
         use std::ptr::null_mut;
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Memory::{
-            CreateFileMappingA, MapViewOfFile, FILE_MAP_ALL_ACCESS, PAGE_READWRITE,
+            CreateFileMappingA, MapViewOfFile, FILE_MAP_WRITE, PAGE_READWRITE,
         };
 
-        let size = std::mem::size_of::<LaiveSharedAudioRing>() as u32;
-        let name = CString::new("Local\\LaiveAudioShmV1").ok()?;
+        if sample_rate != SAMPLE_RATE_HZ {
+            return None;
+        }
 
+        let size = std::mem::size_of::<LaiveSharedAudioRing>();
         unsafe {
             let handle = CreateFileMappingA(
-                INVALID_HANDLE_VALUE,
-                null_mut(),
-                PAGE_READWRITE,
-                0,
-                size,
-                name.as_ptr() as *const u8,
+                INVALID_HANDLE_VALUE, null_mut(), PAGE_READWRITE, 0, size as u32,
+                cr"Local\LaiveAudioShmV1".as_ptr().cast(),
             );
             if handle.is_null() {
                 return None;
             }
-            let view = MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, size as usize);
+            let view = MapViewOfFile(handle, FILE_MAP_WRITE, 0, 0, size);
             if view.Value.is_null() {
                 CloseHandle(handle);
                 return None;
             }
-            let ptr = view.Value as *mut LaiveSharedAudioRing;
-            (*ptr).magic = LAIVE_SHM_MAGIC;
-            (*ptr).version = LAIVE_SHM_VERSION;
-            (*ptr).sample_rate = sample_rate;
-            (*ptr).channels = LAIVE_CHANNELS as u32;
-            (*ptr).write_index.store(0, Ordering::Release);
-            (*ptr).read_index.store(0, Ordering::Release);
-            Some(Self {
-                _handle: handle,
-                ptr,
-            })
-        }
-    }
-
-    /// `pcm`: frames L R L R… já na taxa do anel.
-    pub fn push_interleaved(&mut self, pcm: &[f32]) {
-        unsafe {
-            let ring = &mut *self.ptr;
-            let mut w = ring.write_index.load(Ordering::Acquire) as usize;
-            for frame in pcm.as_chunks::<LAIVE_CHANNELS>().0 {
-                let slot = (w % LAIVE_RING_FRAMES) * LAIVE_CHANNELS;
-                ring.interleaved_pcm[slot] = frame[0];
-                ring.interleaved_pcm[slot + 1] = frame[1];
-                w = w.wrapping_add(1);
-            }
-            ring.write_index.store(w as u32, Ordering::Release);
-        }
-    }
-
-    /// `(write_index, read_index)`: o driver publica o `read_index` a cada bloco que lê.
-    pub fn indices(&self) -> (u32, u32) {
-        unsafe {
-            let ring = &*self.ptr;
-            (ring.write_index.load(Ordering::Acquire), ring.read_index.load(Ordering::Acquire))
-        }
-    }
-
-    pub fn set_sample_rate(&mut self, sample_rate: u32) {
-        unsafe { (*self.ptr).sample_rate = sample_rate };
-    }
-
-    pub fn push_stereo(&mut self, left: &[f32], right: &[f32]) {
-        let frames = left.len().min(right.len());
-        unsafe {
-            let ring = &mut *self.ptr;
-            let mut w = ring.write_index.load(Ordering::Acquire) as usize;
-            for i in 0..frames {
-                let slot = (w % LAIVE_RING_FRAMES) * LAIVE_CHANNELS;
-                ring.interleaved_pcm[slot] = left[i];
-                ring.interleaved_pcm[slot + 1] = right[i];
-                w = w.wrapping_add(1);
-            }
-            ring.write_index.store(w as u32, Ordering::Release);
+            let writer = Self { handle, ptr: view.Value.cast() };
+            writer.initialize_ring();
+            Some(writer)
         }
     }
 }
@@ -118,101 +123,73 @@ impl Drop for ShmAudioWriter {
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Memory::{UnmapViewOfFile, MEMORY_MAPPED_VIEW_ADDRESS};
         unsafe {
-            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
-                Value: self.ptr as *mut std::ffi::c_void,
-            });
-            CloseHandle(self._handle);
+            (*self.ptr).magic.store(0, Ordering::Release);
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.ptr.cast() });
+            CloseHandle(self.handle);
         }
     }
 }
-
-#[cfg(unix)]
-pub struct ShmAudioWriter {
-    fd: libc::c_int,
-    ptr: *mut LaiveSharedAudioRing,
-}
-
-#[cfg(unix)]
-unsafe impl Send for ShmAudioWriter {}
 
 #[cfg(unix)]
 impl ShmAudioWriter {
     pub fn open_or_create(sample_rate: u32) -> Option<Self> {
-        use std::ffi::CString;
         use std::ptr::null_mut;
 
-        let name = CString::new("/laive_audio_v1").ok()?;
-        let size = std::mem::size_of::<LaiveSharedAudioRing>();
+        if sample_rate != SAMPLE_RATE_HZ {
+            return None;
+        }
 
+        let size = std::mem::size_of::<LaiveSharedAudioRing>();
+        // O HAL do macOS pode rodar sob outra conta. Conserva as permissões
+        // anteriores, sujeitas à umask, até homologar o acesso do plug-in.
+        let mode = if cfg!(target_os = "macos") { 0o666 } else { 0o600 };
         unsafe {
-            let fd = libc::shm_open(name.as_ptr(), libc::O_CREAT | libc::O_RDWR, 0o666);
-            if fd < 0 {
-                return None;
+            let name = POSIX_SHM_NAME.as_ptr();
+            let mut fd = libc::shm_open(name, libc::O_CREAT | libc::O_EXCL | libc::O_RDWR, mode);
+            let created = fd >= 0;
+            if !created {
+                if std::io::Error::last_os_error().raw_os_error() != Some(libc::EEXIST) {
+                    return None;
+                }
+                fd = libc::shm_open(name, libc::O_RDWR, 0);
+                if fd < 0 {
+                    return None;
+                }
             }
-            if libc::ftruncate(fd, size as libc::off_t) != 0 {
+            let cleanup = || {
                 libc::close(fd);
-                return None;
+                if created {
+                    libc::shm_unlink(name);
+                }
+                None
+            };
+
+            let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
+            if libc::fstat(fd, metadata.as_mut_ptr()) != 0 {
+                return cleanup();
+            }
+            let metadata = metadata.assume_init();
+            if metadata.st_uid != libc::geteuid() {
+                return cleanup();
+            }
+            // Darwin permite dimensionar um objeto POSIX uma única vez.
+            // Após encerramento abrupto, reaproveita o objeto já dimensionado.
+            if metadata.st_size == 0 {
+                if libc::ftruncate(fd, size as libc::off_t) != 0 {
+                    return cleanup();
+                }
+            } else if metadata.st_size < size as libc::off_t {
+                return cleanup();
             }
             let view = libc::mmap(
-                null_mut(),
-                size,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                fd,
-                0,
+                null_mut(), size, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0,
             );
             if view == libc::MAP_FAILED {
-                libc::close(fd);
-                return None;
+                return cleanup();
             }
-            let ptr = view as *mut LaiveSharedAudioRing;
-            (*ptr).magic = LAIVE_SHM_MAGIC;
-            (*ptr).version = LAIVE_SHM_VERSION;
-            (*ptr).sample_rate = sample_rate;
-            (*ptr).channels = LAIVE_CHANNELS as u32;
-            (*ptr).write_index.store(0, Ordering::Release);
-            (*ptr).read_index.store(0, Ordering::Release);
-            Some(Self { fd, ptr })
-        }
-    }
-
-    pub fn push_interleaved(&mut self, pcm: &[f32]) {
-        unsafe {
-            let ring = &mut *self.ptr;
-            let mut w = ring.write_index.load(Ordering::Acquire) as usize;
-            for frame in pcm.as_chunks::<LAIVE_CHANNELS>().0 {
-                let slot = (w % LAIVE_RING_FRAMES) * LAIVE_CHANNELS;
-                ring.interleaved_pcm[slot] = frame[0];
-                ring.interleaved_pcm[slot + 1] = frame[1];
-                w = w.wrapping_add(1);
-            }
-            ring.write_index.store(w as u32, Ordering::Release);
-        }
-    }
-
-    pub fn indices(&self) -> (u32, u32) {
-        unsafe {
-            let ring = &*self.ptr;
-            (ring.write_index.load(Ordering::Acquire), ring.read_index.load(Ordering::Acquire))
-        }
-    }
-
-    pub fn set_sample_rate(&mut self, sample_rate: u32) {
-        unsafe { (*self.ptr).sample_rate = sample_rate };
-    }
-
-    pub fn push_stereo(&mut self, left: &[f32], right: &[f32]) {
-        let frames = left.len().min(right.len());
-        unsafe {
-            let ring = &mut *self.ptr;
-            let mut w = ring.write_index.load(Ordering::Acquire) as usize;
-            for i in 0..frames {
-                let slot = (w % LAIVE_RING_FRAMES) * LAIVE_CHANNELS;
-                ring.interleaved_pcm[slot] = left[i];
-                ring.interleaved_pcm[slot + 1] = right[i];
-                w = w.wrapping_add(1);
-            }
-            ring.write_index.store(w as u32, Ordering::Release);
+            let writer = Self { fd, ptr: view.cast() };
+            writer.initialize_ring();
+            Some(writer)
         }
     }
 }
@@ -221,10 +198,9 @@ impl ShmAudioWriter {
 impl Drop for ShmAudioWriter {
     fn drop(&mut self) {
         unsafe {
-            libc::munmap(
-                self.ptr as *mut libc::c_void,
-                std::mem::size_of::<LaiveSharedAudioRing>(),
-            );
+            (*self.ptr).magic.store(0, Ordering::Release);
+            libc::shm_unlink(POSIX_SHM_NAME.as_ptr());
+            libc::munmap(self.ptr.cast(), std::mem::size_of::<LaiveSharedAudioRing>());
             libc::close(self.fd);
         }
     }
@@ -243,5 +219,17 @@ impl ShmAudioWriter {
     pub fn indices(&self) -> (u32, u32) {
         (0, 0)
     }
-    pub fn set_sample_rate(&mut self, _sample_rate: u32) {}
+}
+
+#[cfg(all(test, any(windows, unix)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_keeps_native_layout_and_rejects_mismatched_rates() {
+        assert_eq!(std::mem::offset_of!(LaiveSharedAudioRing, write_index), 16);
+        assert_eq!(std::mem::offset_of!(LaiveSharedAudioRing, interleaved_pcm), 24);
+        assert_eq!(std::mem::size_of::<LaiveSharedAudioRing>(), 24 + 4096 * 2 * 4);
+        assert!(ShmAudioWriter::open_or_create(44_100).is_none());
+    }
 }

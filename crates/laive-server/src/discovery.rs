@@ -311,6 +311,7 @@ mod tests {
 
     #[test]
     fn publisher_is_listed_and_subscription_follows_the_name() {
+        let _realtime = crate::net_bridge::REALTIME_TEST.lock().unwrap_or_else(|error| error.into_inner());
         let key = BridgeKey::from_code("culto-2024");
         let ((sa, aa), (sb, ab)) = (sock(), sock());
         let publisher = Discovery::start(
@@ -344,6 +345,7 @@ mod tests {
 
     #[test]
     fn subscribing_to_an_unknown_name_does_nothing_until_it_appears() {
+        let _realtime = crate::net_bridge::REALTIME_TEST.lock().unwrap_or_else(|error| error.into_inner());
         let key = BridgeKey::from_code("culto-2024");
         let ((sa, _), (sb, ab)) = (sock(), sock());
         let listener = Discovery::start(sb, key.clone(), vec![], None, 7321, vec![]).unwrap();
@@ -360,6 +362,7 @@ mod tests {
 
     #[test]
     fn a_different_network_code_sees_nothing_and_cannot_subscribe() {
+        let _realtime = crate::net_bridge::REALTIME_TEST.lock().unwrap_or_else(|error| error.into_inner());
         let ((sa, _), (sb, ab)) = (sock(), sock());
         let publisher = Discovery::start(
             sa,

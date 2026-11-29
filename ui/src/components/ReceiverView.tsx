@@ -1,4 +1,6 @@
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
+import type { WebMonitorState } from '../hooks/useWebMonitor';
+import { WebMonitorControl } from './WebMonitorControl';
 import type { BridgeStatus, ClientCommand, HostInfo, MeterFrame, MixerState } from '../types/mixer';
 import { ObsChecklist } from './ObsChecklist';
 import { WindowControls, isDesktopShell, winCmd } from './WindowControls';
@@ -8,11 +10,14 @@ interface Props {
   meters: MeterFrame | null;
   hostInfo: HostInfo | null;
   connected: boolean;
+  monitor: WebMonitorState;
+  notice: ReactNode;
   onCommand: (cmd: ClientCommand) => void;
 }
 
 const DEFAULT_PORT = 7321;
-const MIN_CODE = 8;
+const MIN_CODE = 16;
+const MAX_CODE = 128;
 
 const EMPTY_BRIDGE: BridgeStatus = {
   role: null,
@@ -40,7 +45,7 @@ function dbToPercent(db: number): number {
   return ((clamped + 60) / 60) * 100;
 }
 
-export function ReceiverView({ mixer, meters, hostInfo, connected, onCommand }: Props) {
+export function ReceiverView({ mixer, meters, hostInfo, connected, monitor, notice, onCommand }: Props) {
   const c = mixer.connection;
   const b: BridgeStatus = { ...EMPTY_BRIDGE, ...c.bridge };
   const running = b.role === 'destination' && b.state !== 'off' && b.state !== 'error';
@@ -48,8 +53,9 @@ export function ReceiverView({ mixer, meters, hostInfo, connected, onCommand }: 
   const [code, setCode] = useState('');
   const [port, setPort] = useState(String(b.port || DEFAULT_PORT));
 
+  const codeLength = Array.from(code.trim()).length;
   const portNum = Number(port);
-  const canStart = Number.isInteger(portNum) && portNum >= 1024 && portNum <= 65535 && code.trim().length >= MIN_CODE;
+  const canStart = Number.isInteger(portNum) && portNum >= 1024 && portNum <= 65535 && codeLength >= MIN_CODE && codeLength <= MAX_CODE;
   const masterStreams = b.streams.filter((st) => st.content === 'master');
 
   const lDb = meters?.master_l_db ?? -90;
@@ -111,6 +117,7 @@ export function ReceiverView({ mixer, meters, hostInfo, connected, onCommand }: 
       </header>
 
       <main className="rx-body">
+        {notice}
         <section className="section rx-card">
           <h2 className="section-title">Recepção da Rede Local</h2>
 
@@ -195,6 +202,21 @@ export function ReceiverView({ mixer, meters, hostInfo, connected, onCommand }: 
               )}
             </div>
           )}
+
+          <div className="row">
+            <WebMonitorControl monitor={monitor} />
+            <button
+              type="button"
+              className="btn"
+              disabled={!connected || (!running && !c.recording)}
+              aria-pressed={c.recording}
+              onClick={() => onCommand({ type: 'toggle_recording' })}
+            >
+              {c.recording ? 'Finalizar WAV' : 'Gravar WAV'}
+            </button>
+          </div>
+          {c.recording_error && <p className="micro warn-text" role="alert">{c.recording_error}</p>}
+          {c.recording_file && <p className="micro muted">{c.recording_file}</p>}
 
           <div className="rx-meters" aria-label="Medidor estéreo de entrada">
             <div className="rx-meter-row">

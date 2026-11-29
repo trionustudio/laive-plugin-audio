@@ -30,12 +30,18 @@ export function AccountView() {
       <section className="section">
         <h2 className="section-title">Sessão</h2>
         <div className="account-session">
-          <p className="muted">
-            Sair encerra o acesso ao painel neste navegador. O áudio que já está indo para o OBS/vMix continua ativo.
-          </p>
-          <button type="button" className="btn btn-danger" onClick={signOut}>
-            Sair da conta
-          </button>
+          {user?.id === 'local' ? (
+            <p className="muted">Modo local. O painel está disponível nesta máquina.</p>
+          ) : (
+            <>
+              <p className="muted">
+                Sair encerra o acesso ao painel neste navegador. O áudio que já está indo para o OBS/vMix continua ativo.
+              </p>
+              <button type="button" className="btn btn-danger" onClick={signOut}>
+                Sair da conta
+              </button>
+            </>
+          )}
         </div>
       </section>
     </div>

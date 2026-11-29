@@ -60,9 +60,10 @@ export function ConnectionView({ mixer, hostInfo, onCommand }: Props) {
   const checking = c.console_status === 'checking';
   // `?? 'idle'`: servidor antigo (ainda não reiniciado) não envia console_status.
   const status = STATUS[c.console_status ?? 'idle'];
+  const programOutput = VIRTUAL_CABLE.test(c.output_device) || c.output_device === c.available_outputs[0];
   const delay = mixer.master.lip_sync_delay_ms;
   const remoteUrl = hostInfo?.lan_url;
-  const noLan = !remoteUrl || remoteUrl.includes('127.0.0.1');
+  const noLan = !remoteUrl?.startsWith('https://');
 
   const setDevices = (input_device: string, output_device: string) =>
     onCommand({ type: 'set_audio_devices', input_device, output_device });
@@ -81,6 +82,7 @@ export function ConnectionView({ mixer, hostInfo, onCommand }: Props) {
           <label className="field">
             Entrada (mesa / interface)
             <Select ariaLabel="Entrada" value={c.input_device} onChange={(v) => setDevices(v, c.output_device)} options={c.available_inputs.map((d) => ({ value: d, label: d }))} />
+            {c.input_error && <span role="status" className="micro warn-text">{c.input_error}</span>}
             {(c.input_channels ?? 0) > 0 && (
               <span className={`micro ${c.input_channels < 32 ? 'warn-text' : ''}`}>
                 {c.input_channels} canais disponíveis
@@ -91,6 +93,7 @@ export function ConnectionView({ mixer, hostInfo, onCommand }: Props) {
           <label className="field">
             Saída local (fone / monitor / cabo virtual)
             <Select ariaLabel="Saída" value={c.output_device} onChange={(v) => setDevices(c.input_device, v)} options={c.available_outputs.map((d) => ({ value: d, label: d }))} />
+            {c.output_error && <span role="status" className="micro warn-text">{c.output_error}</span>}
             {c.available_outputs.some((d) => VIRTUAL_CABLE.test(d)) && (
               <span className="micro">Cabo virtual detectado: escolha-o aqui e, no OBS, use "Captura de entrada de áudio" nele. Funciona sem plugin ASIO.</span>
             )}
@@ -101,27 +104,29 @@ export function ConnectionView({ mixer, hostInfo, onCommand }: Props) {
               <span>Fone local acompanha Solo / PFL</span>
               <button
                 type="button"
-                className={`btn ${(c.local_monitor_follow_solo ?? true) ? 'btn-accent' : ''}`}
-                aria-pressed={c.local_monitor_follow_solo ?? true}
+                className={`btn ${(c.local_monitor_follow_solo && !programOutput) ? 'btn-accent' : ''}`}
+                aria-pressed={c.local_monitor_follow_solo && !programOutput}
+                disabled={programOutput}
                 onClick={() =>
                   onCommand({
                     type: 'set_local_monitor_follow_solo',
-                    enabled: !(c.local_monitor_follow_solo ?? true),
+                    enabled: !(c.local_monitor_follow_solo && !programOutput),
                   })
                 }
               >
-                {(c.local_monitor_follow_solo ?? true) ? 'Ativo' : 'Desligado'}
+                {(c.local_monitor_follow_solo && !programOutput) ? 'Ativo' : 'Desligado'}
               </button>
             </span>
             <span className="micro">
-              {VIRTUAL_CABLE.test(c.output_device)
-                ? 'Atenção: saída atual parece ser um cabo virtual. Desligue esta opção para o Solo não vazar para o OBS.'
+              {programOutput
+                ? 'A saída padrão e os cabos virtuais recebem o Master ST. Escolha um fone dedicado ou use o monitor web para ouvir o Solo/PFL.'
                 : 'Ao clicar em Solo em qualquer canal, o fone local toca o Cue/PFL sem afetar o Master enviado ao OBS/vMix.'}
             </span>
           </div>
 
           <ObsChecklist connection={c} os={hostInfo?.os} onCommand={onCommand} />
 
+          {c.recording_error && <p role="alert" className="micro warn-text">{c.recording_error}</p>}
           {c.recording_file && <p className="micro muted recording-file">Backup WAV: {c.recording_file}</p>}
 
           <div className="field">
@@ -178,7 +183,7 @@ export function ConnectionView({ mixer, hostInfo, onCommand }: Props) {
               <label className="field">
                 IP da X32 (OSC UDP 10023)
                 <input className="input" value={ip} placeholder="192.168.1.50" disabled={!usesOsc} inputMode="decimal" onChange={(e) => setIp(e.target.value)} />
-                {!usesOsc && <span className="micro">Não é usado no modo USB local.</span>}
+                {usesOsc && <span className="micro">O OSC verifica a conexão da mesa. Selecione a entrada L/R no painel Áudio.</span>}
               </label>
               <div className="row">
                 <button
@@ -220,7 +225,7 @@ export function ConnectionView({ mixer, hostInfo, onCommand }: Props) {
           <div className="field remote">
             Painel remoto (celular / tablet / Mac na mesma rede)
             {noLan ? (
-              <span className="micro">Sem rede local detectada.</span>
+              <span className="micro">Acesso local. Ative HTTPS e WorkOS no host para usar o painel remoto.</span>
             ) : (
               <span className="row">
                 <a className="remote-url" href={remoteUrl} target="_blank" rel="noreferrer">

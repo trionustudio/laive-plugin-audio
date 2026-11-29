@@ -110,6 +110,15 @@ impl BridgeConfig {
         }
     }
 
+    pub fn validate_new_code(&self) -> Result<(), String> {
+        const MIN_NEW_CODE: usize = 16;
+        const MAX_CODE: usize = 128;
+        if !(MIN_NEW_CODE..=MAX_CODE).contains(&self.code.trim().chars().count()) {
+            return Err(format!("Use um código do Bridge entre {MIN_NEW_CODE} e {MAX_CODE} caracteres."));
+        }
+        self.validate()
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.code.trim().chars().count() < MIN_CODE_LEN {
             return Err(format!("O código da rede precisa ter ao menos {MIN_CODE_LEN} caracteres."));
@@ -320,6 +329,7 @@ impl Pacer {
     fn push_block(&mut self, block: &[f32], now: Instant) {
         let mut anchor = *self.anchor.get_or_insert(now);
         if now.saturating_duration_since(anchor + self.offset(self.pos)) > MAX_LAG {
+            self.queue.clear();
             anchor = now.checked_sub(self.offset(self.pos)).unwrap_or(now);
         }
         self.anchor = Some(anchor);
@@ -501,7 +511,10 @@ fn run_source(
 
 /// Memória compartilhada lida pelo driver ASIO. O driver publica o `read_index` a cada bloco lido:
 /// daí saem o tamanho do buffer dele e quantos frames ainda esperam leitura.
+pub type DestinationTap = Arc<dyn Fn(&[f32]) + Send + Sync>;
+
 struct ShmSink {
+    tap: DestinationTap,
     writer: ShmAudioWriter,
     last_read: u32,
     last_change_us: u64,
@@ -512,16 +525,16 @@ struct ShmSink {
 impl ShmSink {
     const INACTIVE_AFTER_US: u64 = 500_000;
 
-    fn new(mut writer: ShmAudioWriter) -> Self {
-        writer.set_sample_rate(OUTPUT_SAMPLE_RATE);
+    fn new(writer: ShmAudioWriter, tap: DestinationTap) -> Self {
         let last_read = writer.indices().1;
-        Self { writer, last_read, last_change_us: 0, active: false, deltas: VecDeque::new() }
+        Self { writer, tap, last_read, last_change_us: 0, active: false, deltas: VecDeque::new() }
     }
 }
 
 impl AudioSink for ShmSink {
     fn write(&mut self, interleaved: &[f32]) {
         self.writer.push_interleaved(interleaved);
+        (self.tap)(interleaved);
     }
 
     fn consumer(&mut self, now_us: u64) -> Option<ConsumerState> {
@@ -584,6 +597,7 @@ impl AudioSink for QueueSink {
 /// Fila de saída do dispositivo local (WASAPI): o destino do tipo `Cue` toca aqui, no fone do técnico.
 /// O motor acompanha o relógio da placa de som: ele enche a fila só até a folga pedida e reamostra a deriva.
 struct OutputSink {
+    tap: Option<DestinationTap>,
     queue: Arc<Mutex<VecDeque<f32>>>,
 }
 
@@ -592,6 +606,7 @@ impl AudioSink for OutputSink {
         if let Ok(mut q) = self.queue.lock() {
             q.extend(interleaved);
         }
+        if let Some(tap) = &self.tap { tap(interleaved); }
     }
 
     fn consumer(&mut self, _now_us: u64) -> Option<ConsumerState> {
@@ -602,16 +617,17 @@ impl AudioSink for OutputSink {
 }
 
 /// Destino do Cue: o estéreo recebido toca na saída de áudio escolhida nesta máquina.
-pub fn start_destination_cue(cfg: &BridgeConfig, queue: Arc<Mutex<VecDeque<f32>>>) -> Result<BridgeHandle, String> {
-    launch_destination(cfg, OutputSink { queue }, |_| None).map_err(|(e, _)| e)
+pub fn start_destination_cue(cfg: &BridgeConfig, queue: Arc<Mutex<VecDeque<f32>>>, tap: DestinationTap) -> Result<BridgeHandle, String> {
+    launch_destination(cfg, OutputSink { queue, tap: Some(tap) }, |_| None).map_err(|(e, _)| e)
 }
 
 /// Em caso de erro devolve a memória compartilhada (quando ainda a tem) para o laço de áudio local.
 pub fn start_destination(
     cfg: &BridgeConfig,
     writer: ShmAudioWriter,
+    tap: DestinationTap,
 ) -> Result<BridgeHandle, (String, Option<ShmAudioWriter>)> {
-    launch_destination(cfg, ShmSink::new(writer), |s| Some(s.writer)).map_err(|(e, sink)| (e, sink.map(|s| s.writer)))
+    launch_destination(cfg, ShmSink::new(writer, tap), |s| Some(s.writer)).map_err(|(e, sink)| (e, sink.map(|s| s.writer)))
 }
 
 /// Destino do motor remoto: os 32 canais recebidos entram na fila de entradas do motor local.
@@ -655,6 +671,10 @@ fn launch_destination<S: AudioSink + Send + 'static>(
         .spawn(move || finish(run_destination(&sock, &key, sink, &sp, &st, &pk, Some(&disc))))
         .map_err(|e| (e.to_string(), None))?;
     Ok(BridgeHandle { role: BridgeRole::Destination, stop, join: Some(join), status, discovery, peaks })
+}
+
+pub fn verify_destination_port(port: u16) -> Result<(), String> {
+    bind_destination(port).map(drop)
 }
 
 fn bind_destination(port: u16) -> Result<UdpSocket, String> {
@@ -703,8 +723,8 @@ fn run_destination<S: AudioSink>(
             });
         }
 
-        // Esvazia o que chegou desde a última volta.
-        loop {
+        // Limita o trabalho entre chamadas ao motor, inclusive durante rajadas.
+        for _ in 0..512 {
             match sock.recv_from(&mut buf) {
                 Ok((n, from)) => match BridgePacket::decode(&buf[..n], key) {
                     Ok(packet) => {
@@ -796,6 +816,9 @@ fn run_destination<S: AudioSink>(
     }
     engine.into_sink()
 }
+
+#[cfg(test)]
+pub(crate) static REALTIME_TEST: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 fn invalid_b_is_rejected() -> bool {
@@ -919,6 +942,7 @@ mod tests {
 
     #[test]
     fn audio_flows_between_source_and_destination_over_udp() {
+        let _realtime = REALTIME_TEST.lock().unwrap_or_else(|error| error.into_inner());
         let dest = spawn_destination("culto-2024");
         let (source, tx) = start_source(&cfg(BridgeRole::Source, dest.port, "culto-2024"), 48_000).unwrap();
         stream_sine(&tx, 3);
@@ -943,7 +967,9 @@ mod tests {
         // Janela de 1 s no meio da transmissão (antes dela vêm o silêncio da partida).
         let tail = &left[48_000..2 * 48_000];
         let crossings = tail.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
-        assert!((340..=450).contains(&crossings), "440 Hz esperado, cruzamentos/s = {crossings}");
+        assert!((340..=450).contains(&crossings),
+            "440 Hz esperado, cruzamentos/s = {crossings}; enviados={}, recebidos={}, perdidos={}, underruns={}",
+            src.packets, dst.packets, dst.lost, dst.underruns);
         let max_step = tail.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
         assert!(max_step < 0.06, "clique no áudio recebido: {max_step}");
         let rms = (tail.iter().map(|v| v * v).sum::<f32>() / tail.len() as f32).sqrt();
@@ -952,6 +978,7 @@ mod tests {
 
     #[test]
     fn destination_ignores_audio_with_the_wrong_code() {
+        let _realtime = REALTIME_TEST.lock().unwrap_or_else(|error| error.into_inner());
         let dest = spawn_destination("codigo-certo");
         let (source, tx) = start_source(&cfg(BridgeRole::Source, dest.port, "codigo-errado"), 48_000).unwrap();
         stream_sine(&tx, 1);
@@ -970,6 +997,7 @@ mod tests {
 
     #[test]
     fn destination_finds_the_source_by_name_and_receives_without_any_ip() {
+        let _realtime = REALTIME_TEST.lock().unwrap_or_else(|error| error.into_inner());
         let key = BridgeKey::from_code("culto-2024");
 
         // Destino: socket de áudio + descoberta (ouve na própria porta, sem broadcast).
@@ -1015,7 +1043,9 @@ mod tests {
         let left: Vec<f32> = out.lock().unwrap().iter().step_by(2).copied().collect();
         let tail = &left[4 * 48_000..5 * 48_000];
         let crossings = tail.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
-        assert!((340..=450).contains(&crossings), "440 Hz esperado, cruzamentos/s = {crossings}");
+        assert!((340..=450).contains(&crossings),
+            "440 Hz esperado, cruzamentos/s = {crossings}; enviados={}, recebidos={}, perdidos={}, underruns={}",
+            src.packets, dst.packets, dst.lost, dst.underruns);
     }
 
     #[test]
@@ -1032,6 +1062,7 @@ mod tests {
     /// Motor remoto de ponta a ponta: 32 canais pela rede, cada um com seu valor, sem misturar.
     #[test]
     fn thirty_two_input_channels_cross_the_network_intact() {
+        let _realtime = REALTIME_TEST.lock().unwrap_or_else(|error| error.into_inner());
         struct Sink32(Arc<Mutex<Vec<f32>>>);
         impl AudioSink for Sink32 {
             fn channels(&self) -> usize {
@@ -1105,6 +1136,7 @@ mod tests {
 
     #[test]
     fn two_paths_deliver_each_packet_once() {
+        let _realtime = REALTIME_TEST.lock().unwrap_or_else(|error| error.into_inner());
         let dest = spawn_destination_on("culto-2024", "0.0.0.0:0");
         let mut c = cfg(BridgeRole::Source, dest.port, "culto-2024");
         c.peer_ip_b = "127.0.0.2".to_string();
@@ -1129,6 +1161,7 @@ mod tests {
     /// Cue no fone do técnico: o motor segue o relógio da placa de som (que aqui roda 80 ppm adiantado).
     #[test]
     fn cue_destination_follows_the_sound_device_clock() {
+        let _realtime = REALTIME_TEST.lock().unwrap_or_else(|error| error.into_inner());
         let queue: Arc<Mutex<VecDeque<f32>>> = Arc::default();
         let sock = udp_socket("127.0.0.1:0".parse().unwrap()).unwrap();
         sock.set_nonblocking(true).unwrap();
@@ -1138,7 +1171,7 @@ mod tests {
         let (sp, st, q) = (stop.clone(), status.clone(), queue.clone());
         let rx = thread::spawn(move || {
             let peaks: [AtomicU32; 2] = Default::default();
-            run_destination(&sock, &key, OutputSink { queue: q }, &sp, &st, &peaks, None);
+            run_destination(&sock, &key, OutputSink { queue: q, tap: None }, &sp, &st, &peaks, None);
         });
 
         // "Placa de som": a cada 5 ms puxa 240 frames (+80 ppm) e registra o que tocou e as faltas.

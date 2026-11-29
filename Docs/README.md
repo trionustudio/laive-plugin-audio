@@ -22,7 +22,7 @@ Esta pasta reúne a documentação institucional, arquitetural, de design e a es
    - Visão modular do workspace Rust + UI
    - Drivers virtuais (`Laive Audio ASIO` em Rust e base `CoreAudio HAL`) via `Local\LaiveAudioShmV1`
    - Isolamento do motor, persistência atômica e barramento duplo (`ST` + `Cue/PFL`)
-   - Transporte em rede (*Laive Bridge v2* UDP `7321`/`7322`, HMAC-SHA256, jitter buffer e reamostrador cúbico)
+   - Transporte em rede (*Laive Bridge v3* UDP `7321`/`7322`, ChaCha20-Poly1305, jitter buffer e reamostrador cúbico)
    - Camada `MixerAdapter` (`X32OscAdapter`) e autenticação WorkOS
 
 3. [**03 — Cadeia DSP, Automação, Monitoramento, Co-piloto e Interface**](03-dsp-automacao-e-ui.md)
@@ -35,7 +35,7 @@ Esta pasta reúne a documentação institucional, arquitetural, de design e a es
    - Paleta semântica, layout (Sidebar, Header, AlertsBar, Workspace, MasterRail) e componentes táteis
 
 5. [**05 — Login com WorkOS AuthKit**](05-workos-login.md)
-   - Configuração do dashboard WorkOS, `VITE_WORKOS_CLIENT_ID`, `WORKOS_CLIENT_ID` e cache `workos-jwks.json`
+   - Configuração do painel remoto HTTPS, WorkOS e cache de chaves
 
 ---
 
@@ -49,7 +49,7 @@ Esta pasta reúne a documentação institucional, arquitetural, de design e a es
 | `crates/laive-server` | [**laive-server.md**](modulos/laive-server.md) | Host HTTP/WebSocket (`:7320`), CPAL/WASAPI, memória compartilhada, Bridge LAN, WorkOS Auth, Co-piloto IA, WAV e `store`. |
 | `crates/laive-asio-win` | [**laive-asio-win.md**](modulos/laive-asio-win.md) | Driver ASIO 2.3 COM DLL em Rust (`LaiveAudioASIO.dll`) e contratos em `drivers/`. |
 | `crates/laive-desktop` | [**laive-desktop.md**](modulos/laive-desktop.md) | Janela desktop Windows WebView2 sem bordas (`tao` + `wry`) e inicialização automática do servidor. |
-| `crates/laive-installer` | [**laive-installer.md**](modulos/laive-installer.md) | Instalador autoextraível x64, scripts `installer/` (`setup.ps1`, `build-installer.ps1`, `uninstall.ps1`) e `scripts/`. |
+| `crates/laive-installer` | [**laive-installer.md**](modulos/laive-installer.md) | Empacotamento Windows x64 e macOS, assinatura e publicação por tag. |
 | `ui/` | [**ui.md**](modulos/ui.md) | Frontend React 19 + TypeScript + Vite (LADS v2), hook WebSocket, views e componentes. |
 
 ---

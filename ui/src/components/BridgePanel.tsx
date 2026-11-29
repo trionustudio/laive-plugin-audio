@@ -15,7 +15,8 @@ function generateCode(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(16));
   return Array.from(bytes, (b) => alphabet[b % alphabet.length]).join('');
 }
-const MIN_CODE = 8;
+const MIN_CODE = 16;
+const MAX_CODE = 128;
 
 const ROLES: { value: BridgeRole; label: string; hint: string }[] = [
   { value: 'source', label: 'Fonte (junto da mesa)', hint: 'Publica o Master desta máquina na rede. Os destinos escolhem o stream pelo nome.' },
@@ -79,9 +80,10 @@ export function BridgePanel({ status, onCommand }: Props) {
     if (s.port) setPort(String(s.port));
   }, [s.role, s.content, s.stream_name, s.peer, s.port]);
 
+  const codeLength = Array.from(code.trim()).length;
   const portNum = Number(port);
   const portOk = Number.isInteger(portNum) && portNum >= 1024 && portNum <= 65535;
-  const codeOk = code.trim().length >= MIN_CODE;
+  const codeOk = codeLength >= MIN_CODE && codeLength <= MAX_CODE;
   const nameOk = role === 'destination' || (streamName.trim().length > 0 && streamName.trim().length <= 48);
   const canStart = portOk && codeOk && nameOk;
   const hint = ROLES.find((r) => r.value === role)?.hint;

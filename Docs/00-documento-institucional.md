@@ -23,7 +23,7 @@ O **Laive Áudio Driver** unifica em uma única plataforma leve, modular e multi
 
 1. **Driver Virtual Nativo (`Laive Audio ASIO` / `CoreAudio HAL`):** conecta o motor de áudio diretamente ao OBS Studio e vMix sem cabos virtuais genéricos de terceiros.
 2. **Motor DSP Dedicado para Live (`laive-dsp`):** processamento musical enxuto e eficiente — HPF, EQ de 3 bandas com palco visual interativo, Compressor, Gate, Reverb/Delay, Subgrupos dinâmicos, Limiter Lookahead True Peak, Delay de Lip-Sync e medição **ITU-R BS.1770-4 / EBU R128** calibrada para plataformas de streaming (`-14 LUFS`, `-1,0 dBTP`).
-3. **Transporte em Rede *Laive Bridge v2*:** substitui soluções proprietárias como Dante usando a rede Ethernet Gigabit comum da igreja ou evento, com descoberta automática por nome, autenticação criptográfica (**HMAC-SHA256 / PBKDF2**), compensação adaptativa de *jitter* e controle de deriva de relógio.
+3. **Transporte em Rede *Laive Bridge v3*:** substitui soluções proprietárias como Dante usando a rede Ethernet Gigabit comum da igreja ou evento, com descoberta automática por nome, autenticação criptográfica (**ChaCha20-Poly1305 / PBKDF2-SHA256**), compensação adaptativa de *jitter* e controle de deriva de relógio.
 4. **Operação Segura e Resiliente:**
    - O áudio **nunca depende de internet ou login** para continuar no ar.
    - **Monitor de Áudio por Regras:** vigilância contínua com histerese para clipping, true peak, silêncio, loudness e cancelamento de fase.

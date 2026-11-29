@@ -12,10 +12,11 @@ Implementação do driver virtual **ASIO 2.3 COM DLL (x64)** em Rust para Window
   - **Registro:** `HKLM\SOFTWARE\ASIO\Laive Audio ASIO` e `HKCR\CLSID\{...}` via `regsvr32 LaiveAudioASIO.dll`.
 - **Formato de Áudio:**
   - 2 canais de entrada virtual para o host (vMix, Reaper, OBS via `obs-asio`).
-  - **48 kHz**, `ASIOSTFloat32LSB` (`19`).
+  - **48 kHz**, `ASIOSTFloat32LSB` (`19`). Configure o aplicativo de captura para 48 kHz.
+  - Buffers de 128 a 1.024 frames em passos de 64. A DLL seleciona o canal pelo índice solicitado pelo aplicativo e usa temporização por prazo e contagem de amostras.
 - **Contrato de Memória Compartilhada (`Local\LaiveAudioShmV1`):**
   - Mapeia `LaiveSharedAudioRing` (`magic = 0x4C415645`, `version = 1`, `4096` frames estéreo intercalados).
-  - A cada bloco lido e entregue ao callback `buffer_switch` do host ASIO, o driver **publica `read_index` atomicamente** para que o `laive-server` (e o receptor do *Laive Bridge*) sincronize a cadência de escrita sem *underruns* nem acúmulo de latência.
+  - A cada bloco lido e entregue ao callback `buffer_switch` do host ASIO, o driver **publica `read_index` atomicamente** para que o `laive-server` (e o receptor do *Laive Bridge*) sincronize a cadência de escrita para limitar o acúmulo de latência. Quando a fila esvazia, a DLL produz silêncio e volta a encher o buffer.
 - **Vantagem:** por ser uma DLL COM em *user-mode*, não exige assinatura EV de driver de kernel nem *Test Mode* do Windows.
 
 ---

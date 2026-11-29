@@ -5,7 +5,6 @@
 //! usa `tokio::sync::broadcast` com fila curta (clientes lentos pulam blocos antigos).
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket};
 use serde::Deserialize;
@@ -140,26 +139,23 @@ pub fn encode_packet(chunk: &MonitorChunk, mode: MonitorMode) -> Vec<u8> {
 }
 
 pub async fn handle_monitor_socket(mut socket: WebSocket, hub: WebMonitorHub, auth: Option<Arc<Auth>>) {
-    if let Some(auth) = auth {
-        let first = tokio::time::timeout(Duration::from_secs(5), socket.recv()).await;
-        let token = match first {
-            Ok(Some(Ok(Message::Text(text)))) => serde_json::from_str::<serde_json::Value>(&text)
-                .ok()
-                .filter(|v| v["type"] == "auth")
-                .and_then(|v| v["token"].as_str().map(str::to_string)),
-            _ => None,
-        };
-        if !matches!(&token, Some(t) if auth.verify(t).await) {
-            let _ = socket.send(Message::Text(r#"{"type":"error","message":"unauthorized"}"#.into())).await;
-            return;
-        }
-    }
+    let mut session = match crate::auth::begin_session(&mut socket, auth.as_deref()).await {
+        Ok(session) => session,
+        Err(()) => return,
+    };
 
     let mut rx = hub.subscribe();
     let mut mode = MonitorMode::Auto;
 
     loop {
         tokio::select! {
+            biased;
+            _ = crate::auth::wait_for_expiry(session.as_ref()) => {
+                let Some(auth) = &auth else { break; };
+                let Some(renewed) = crate::auth::renew_session(&mut socket, auth, session.as_ref()).await else { break; };
+                session = Some(renewed);
+                rx = hub.subscribe();
+            }
             msg = rx.recv() => {
                 match msg {
                     Ok(chunk) => {
@@ -184,7 +180,7 @@ pub async fn handle_monitor_socket(mut socket: WebSocket, hub: WebMonitorHub, au
                             mode = next;
                         }
                     }
-                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                     _ => {}
                 }
             }
