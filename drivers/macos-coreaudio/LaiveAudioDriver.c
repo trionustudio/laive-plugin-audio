@@ -27,6 +27,11 @@
 
 #include "../shared/laive_shm.h"
 
+// O SDK novo não declara mais este seletor em AudioServerPlugIn.h; o valor é o 'slay' de AudioHardware.h.
+#ifndef kAudioDevicePropertyStreamConfiguration
+#define kAudioDevicePropertyStreamConfiguration ((AudioObjectPropertySelector)'slay')
+#endif
+
 #define kPlugIn_BundleID "com.laive.audio.driver"
 #define kObjectID_PlugIn kAudioObjectPlugInObject
 #define kObjectID_Device 2
@@ -438,7 +443,6 @@ static OSStatus Laive_GetPropertyDataSize(AudioServerPlugInDriverRef inDriver, A
         case kAudioStreamPropertyDirection:
         case kAudioStreamPropertyTerminalType:
         case kAudioStreamPropertyStartingChannel:
-        case kAudioStreamPropertyLatency:
             *outDataSize = sizeof(UInt32);
             return noErr;
         case kAudioDevicePropertyNominalSampleRate:
@@ -541,7 +545,6 @@ static OSStatus Laive_GetPropertyData(AudioServerPlugInDriverRef inDriver, Audio
         case kAudioDevicePropertyLatency:
         case kAudioDevicePropertySafetyOffset:
         case kAudioDevicePropertyIsHidden:
-        case kAudioStreamPropertyLatency:
             *(UInt32 *)outData = 0;
             *outDataSize = sizeof(UInt32);
             return noErr;
