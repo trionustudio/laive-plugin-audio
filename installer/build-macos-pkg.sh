@@ -142,6 +142,14 @@ EOF
   codesign --verify --deep --strict "$APP_DIR"
   codesign --verify --strict "$HAL_DIR/LaiveAudio.driver"
   PACKAGE_SIGN_ARGS=(--sign "$LAIVE_MACOS_INSTALLER_IDENTITY")
+else
+  # Sem identidade Developer ID: assinatura ad-hoc (`-`) só para teste. O Apple Silicon não executa binário sem
+  # assinatura, e o coreaudiod só considera carregar o driver HAL se o bundle estiver selado. Não é notarizado.
+  codesign --force --sign - "$APP_DIR/Contents/Resources/laive-server"
+  codesign --force --sign - "$APP_DIR"
+  codesign --force --sign - "$HAL_DIR/LaiveAudio.driver"
+  codesign --verify --deep --strict "$APP_DIR"
+  codesign --verify --strict "$HAL_DIR/LaiveAudio.driver"
 fi
 
 # Bash 3.2 do macOS falha com `set -u` ao expandir array vazio: o `+` só expande quando há itens.
