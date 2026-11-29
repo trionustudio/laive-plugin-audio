@@ -1532,14 +1532,14 @@ dependencies = [
 
 [[package]]
 name = "laive-asio-win"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "laive-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ring",
  "serde",
@@ -1549,7 +1549,7 @@ dependencies = [
 
 [[package]]
 name = "laive-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "reqwest",
  "serde_json",
@@ -1560,18 +1560,18 @@ dependencies = [
 
 [[package]]
 name = "laive-dsp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "laive-core",
 ]
 
 [[package]]
 name = "laive-installer"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "laive-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -1598,7 +1598,7 @@ dependencies = [
 
 [[package]]
 name = "laive-x32"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rosc",
  "thiserror 2.0.21",

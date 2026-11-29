@@ -2,6 +2,14 @@
 
 Todas as mudanças relevantes do Laive Áudio Driver. O formato segue o [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e as versões seguem o [versionamento semântico](https://semver.org/lang/pt-BR/).
 
+## [0.1.1] - 2026-11-29
+
+### Adicionado
+- macOS: o aplicativo agora abre o painel em uma janela própria (WKWebView), em vez do navegador. Links externos e o painel remoto HTTPS continuam abrindo no navegador padrão.
+
+### Observações
+- Os instaladores continuam sem assinatura de código.
+
 ## [0.1.0] - 2026-11-29
 
 Primeira pré-release pública, com instaladores sem assinatura de código.
