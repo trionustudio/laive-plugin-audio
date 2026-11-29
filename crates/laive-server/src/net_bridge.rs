@@ -1164,6 +1164,19 @@ mod tests {
     #[test]
     fn cue_destination_follows_the_sound_device_clock() {
         let _realtime = REALTIME_TEST.lock().unwrap_or_else(|error| error.into_inner());
+        // Diagnóstico: quanto o `sleep(1 ms)` realmente dura nesta máquina (o laço do destino depende disso).
+        let sleeps: Vec<f64> = (0..200)
+            .map(|_| {
+                let t = Instant::now();
+                thread::sleep(POLL);
+                t.elapsed().as_secs_f64() * 1e3
+            })
+            .collect();
+        let sleep_info = format!(
+            "sleep(1ms): média {:.2} ms, máx {:.2} ms",
+            sleeps.iter().sum::<f64>() / sleeps.len() as f64,
+            sleeps.iter().cloned().fold(0.0, f64::max)
+        );
         let queue: Arc<Mutex<VecDeque<f32>>> = Arc::default();
         let sock = udp_socket("127.0.0.1:0".parse().unwrap()).unwrap();
         sock.set_nonblocking(true).unwrap();
@@ -1213,7 +1226,7 @@ mod tests {
         let dst = status.lock().unwrap().clone();
 
         let (audio, starves) = &*played.lock().unwrap();
-        assert!(audio.len() > 5 * 48_000, "tocou {} frames; origem: {src:?}; destino: {dst:?}", audio.len());
+        assert!(audio.len() > 5 * 48_000, "tocou {} frames, faltas {}; {sleep_info}; origem: {src:?}; destino: {dst:?}", audio.len(), starves.len());
         // shortcut: runner compartilhado do CI tem jitter de agendamento ausente na máquina local; revisar se ficar flaky fora do CI.
         let max_starves = if std::env::var_os("CI").is_some() { 30 } else { 2 };
         assert!(starves.len() <= max_starves, "a placa ficou sem áudio {} vezes", starves.len());
