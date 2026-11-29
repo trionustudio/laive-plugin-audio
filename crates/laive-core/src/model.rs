@@ -371,6 +371,24 @@ pub struct BridgeStatus {
     /// Nome do stream que o destino quer receber.
     #[serde(default)]
     pub subscribed: Option<String>,
+    /// Destino: pedindo o código às fontes da rede (pareamento por 1 clique).
+    #[serde(default)]
+    pub pairing: bool,
+    /// Fonte: receptor esperando o aceite para receber o código.
+    #[serde(default)]
+    pub pair_request: Option<PairRequest>,
+    /// Destino: PIN de 4 dígitos que a fonte também mostra; só aceite se forem iguais.
+    #[serde(default)]
+    pub pair_pin: Option<String>,
+}
+
+/// Receptor que pediu pareamento: a fonte mostra nome e IP para o usuário aceitar ou recusar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairRequest {
+    pub name: String,
+    pub ip: String,
+    /// PIN de conferência: precisa ser igual ao que o receptor mostra.
+    pub pin: String,
 }
 
 /// Perfil operacional desta máquina (persistido em disco).

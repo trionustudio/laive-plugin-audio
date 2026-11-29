@@ -202,6 +202,14 @@ pub enum ClientCommand {
         stream_name: String,
     },
     StopBridge,
+    /// Destino: `true` começa a pedir o código às fontes da rede; `false` cancela.
+    PairSearch {
+        enable: bool,
+    },
+    /// Fonte: aceita ou recusa o receptor que pediu pareamento.
+    PairAnswer {
+        accept: bool,
+    },
     /// Bloco do motor: `true` = 5 ms (baixa latência, mais CPU), `false` = 20 ms.
     SetEngineLatency {
         low_latency: bool,

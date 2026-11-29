@@ -161,6 +161,12 @@ export interface BridgeStatus {
   paths: number;
   /** Stream que o destino quer receber, pelo nome. */
   subscribed: string | null;
+  /** Destino: pedindo o código às fontes da rede (pareamento por 1 clique). */
+  pairing?: boolean;
+  /** Fonte: receptor esperando o aceite. */
+  pair_request?: { name: string; ip: string; pin: string } | null;
+  /** Destino: PIN de 4 dígitos; precisa ser igual ao da fonte. */
+  pair_pin?: string | null;
 }
 
 export type MachineProfile = 'mixer' | 'receiver';
@@ -313,6 +319,8 @@ export type ClientCommand =
   | { type: 'connect_console'; console_ip: string; bridge_mode: string }
   | { type: 'start_bridge'; role: BridgeRole; content: BridgeContent; peer_ip: string; peer_ip_b: string; port: number; code: string; stream_name: string }
   | { type: 'stop_bridge' }
+  | { type: 'pair_search'; enable: boolean }
+  | { type: 'pair_answer'; accept: boolean }
   | { type: 'set_engine_latency'; low_latency: boolean }
   | { type: 'set_subscription'; name: string | null }
   | { type: 'set_machine_profile'; profile: MachineProfile }

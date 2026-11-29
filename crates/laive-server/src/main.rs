@@ -4,6 +4,7 @@ mod copilot;
 mod discovery;
 mod net_bridge;
 mod obs_check;
+mod pairing;
 mod recording;
 mod panel_access;
 mod secret;
@@ -82,6 +83,8 @@ struct AppState {
     bridge: Arc<Mutex<Option<net_bridge::BridgeHandle>>>,
     /// Último erro ao ligar a ponte; limpo ao ligar ou parar.
     bridge_error: Arc<Mutex<String>>,
+    /// Pareamento por 1 clique; `None` se a porta estava ocupada.
+    pairing: Option<Arc<pairing::Pairing>>,
     /// Esta máquina só recebe áudio da rede: o laço local de mixagem fica parado.
     dest_mode: Arc<std::sync::atomic::AtomicBool>,
     /// As entradas do motor vêm da rede (destino do tipo `Inputs`), não da placa.
@@ -211,6 +214,7 @@ async fn main() {
         bridge_config: Arc::default(),
         bridge: Arc::default(),
         bridge_error: Arc::default(),
+        pairing: pairing::Pairing::start().map(Arc::new).map_err(|e| warn!("{e}")).ok(),
         dest_mode,
         remote_inputs: Arc::default(),
         alerts: Arc::default(),
@@ -594,6 +598,16 @@ async fn apply_command(state: &AppState, cmd: ClientCommand) {
             m.connection.test_tone = !m.connection.test_tone;
         }
         ClientCommand::StartBridge { role, content, peer_ip, peer_ip_b, port, code, stream_name } => {
+            // Fonte sem código: reaproveita o salvo (receptores já pareados continuam valendo) ou cria um.
+            let code = if code.trim().is_empty() && role == BridgeRole::Source {
+                store::load_bridge()
+                    .filter(|f| f.config.role == BridgeRole::Source)
+                    .map(|f| f.config.code)
+                    .filter(|c| !c.trim().is_empty())
+                    .unwrap_or_else(|| Uuid::new_v4().simple().to_string())
+            } else {
+                code
+            };
             let mut config = net_bridge::BridgeConfig::new(role, content, &peer_ip, port, &code, &stream_name);
             config.peer_ip_b = peer_ip_b.trim().to_string();
             // O stream assinado antes continua valendo (o destino reassina pelo nome).
@@ -641,6 +655,33 @@ async fn apply_command(state: &AppState, cmd: ClientCommand) {
             if let Some(error) = save_error {
                 report_command_error(state, format!("Não foi possível gravar a parada do Bridge: {error}"));
             }
+            return;
+        }
+        ClientCommand::PairSearch { enable } => {
+            match &state.pairing {
+                Some(p) if enable => p.search(),
+                Some(p) => p.cancel(),
+                None => report_command_error(state, "Pareamento indisponível: a porta de pareamento está ocupada.".to_string()),
+            }
+            publish_bridge_status(state).await;
+            return;
+        }
+        ClientCommand::PairAnswer { accept } => {
+            if let Some(p) = &state.pairing {
+                let source = state.bridge_config.lock().ok().and_then(|c| c.clone()).filter(|c| c.role == BridgeRole::Source);
+                let result = match (accept, source) {
+                    (true, Some(c)) => p.accept(&pairing::Payload { code: c.code, stream_name: c.stream_name, content: c.content }),
+                    (true, None) => Err("Inicie o Bridge como Fonte antes de aceitar o receptor.".to_string()),
+                    (false, _) => {
+                        p.decline();
+                        Ok(())
+                    }
+                };
+                if let Err(error) = result {
+                    report_command_error(state, error);
+                }
+            }
+            publish_bridge_status(state).await;
             return;
         }
         ClientCommand::ConnectConsole {
@@ -1351,6 +1392,43 @@ async fn resume_bridge(state: &AppState) {
 }
 
 fn bridge_snapshot(state: &AppState) -> BridgeStatus {
+    let mut status = bridge_core_snapshot(state);
+    if let Some(p) = &state.pairing {
+        status.pairing = p.searching();
+        status.pair_pin = p.pin();
+        if status.role == Some(BridgeRole::Source) && status.state != BridgeState::Error {
+            status.pair_request =
+                p.incoming().map(|(name, ip, pin)| laive_core::model::PairRequest { name, ip: ip.to_string(), pin });
+        }
+    }
+    status
+}
+
+/// Destino recém-pareado: liga a ponte com o código recebido e já assina o stream da fonte.
+async fn apply_pairing(state: &AppState) {
+    let Some(payload) = state.pairing.as_ref().and_then(|p| p.take_granted()) else { return };
+    let mut config = net_bridge::BridgeConfig::new(
+        BridgeRole::Destination,
+        payload.content,
+        "",
+        net_bridge::DEFAULT_PORT,
+        &payload.code,
+        "",
+    );
+    config.subscription = Some(payload.stream_name).filter(|n| !n.trim().is_empty());
+    if let Err(error) = config.validate_new_code() {
+        report_command_error(state, error);
+        return;
+    }
+    if start_bridge(state, config.clone()).await
+        && let Err(error) = store::save_bridge(&store::BridgeFile { enabled: true, config })
+    {
+        report_command_error(state, format!("Pareado, mas a configuração não foi gravada: {error}"));
+    }
+    publish_bridge_status(state).await;
+}
+
+fn bridge_core_snapshot(state: &AppState) -> BridgeStatus {
     let guard = state.bridge.lock().unwrap_or_else(|e| e.into_inner());
     let error = state.bridge_error.lock().map(|e| e.clone()).unwrap_or_default();
     match guard.as_ref() {
@@ -1427,6 +1505,7 @@ fn spawn_bridge_watcher(state: AppState) {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         loop {
             tick.tick().await;
+            apply_pairing(&state).await;
             publish_bridge_status(&state).await;
             use std::sync::atomic::Ordering::Acquire;
             let remote = state.remote_inputs.load(Acquire);

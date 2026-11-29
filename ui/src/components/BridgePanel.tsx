@@ -85,7 +85,8 @@ export function BridgePanel({ status, onCommand }: Props) {
   const portOk = Number.isInteger(portNum) && portNum >= 1024 && portNum <= 65535;
   const codeOk = codeLength >= MIN_CODE && codeLength <= MAX_CODE;
   const nameOk = role === 'destination' || (streamName.trim().length > 0 && streamName.trim().length <= 48);
-  const canStart = portOk && codeOk && nameOk;
+  // Fonte sem código: o servidor cria um e os receptores o recebem pelo pareamento.
+  const canStart = portOk && (codeOk || (role === 'source' && codeLength === 0)) && nameOk;
   const hint = ROLES.find((r) => r.value === role)?.hint;
   const contentHint = CONTENTS.find((c) => c.value === content)?.hint;
   const pickContent = (c: BridgeContent) => {
@@ -152,6 +153,24 @@ export function BridgePanel({ status, onCommand }: Props) {
         </>
       )}
 
+      {s.role === 'source' && s.pair_request && (
+        <div className="field" role="alert">
+          <strong>
+            “{s.pair_request.name}” ({s.pair_request.ip}) quer receber o áudio. Aceitar este receptor?
+          </strong>
+          <span className="mono" style={{ fontSize: '1.8rem', letterSpacing: '0.25em' }}>{s.pair_request.pin}</span>
+          <span className="micro">Aceite só se o receptor mostrar exatamente este número.</span>
+          <div className="row">
+            <button type="button" className="btn btn-accent" onClick={() => onCommand({ type: 'pair_answer', accept: true })}>
+              Aceitar
+            </button>
+            <button type="button" className="btn" onClick={() => onCommand({ type: 'pair_answer', accept: false })}>
+              Recusar
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="row">
         <label className="field">
           Código da rede
@@ -161,7 +180,7 @@ export function BridgePanel({ status, onCommand }: Props) {
             autoComplete="off"
             value={code}
             disabled={running}
-            placeholder={running ? 'em uso' : `mínimo ${MIN_CODE} caracteres`}
+            placeholder={running ? 'em uso' : role === 'source' ? 'vazio = automático (receptores pareiam com 1 clique)' : `mínimo ${MIN_CODE} caracteres`}
             onChange={(e) => setCode(e.target.value)}
           />
           {!running && (

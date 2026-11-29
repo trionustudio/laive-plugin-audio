@@ -1584,6 +1584,7 @@ dependencies = [
  "laive-x32",
  "libc",
  "reqwest",
+ "ring",
  "security-framework",
  "serde",
  "serde_json",

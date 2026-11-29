@@ -121,9 +121,33 @@ export function ReceiverView({ mixer, meters, hostInfo, connected, monitor, noti
         <section className="section rx-card">
           <h2 className="section-title">Recepção da Rede Local</h2>
 
+          {!running && (
+            <div className="row">
+              {b.pairing ? (
+                <button type="button" className="btn" onClick={() => onCommand({ type: 'pair_search', enable: false })}>
+                  Cancelar
+                </button>
+              ) : (
+                <button type="button" className="btn btn-accent" onClick={() => onCommand({ type: 'pair_search', enable: true })}>
+                  Parear com a mesa
+                </button>
+              )}
+              <span className={`status ${b.pairing ? 'status-busy' : ''}`}>
+                {b.pairing
+                  ? b.pair_pin
+                    ? 'Confira o número na mesa e clique em Aceitar só se for igual.'
+                    : 'Procurando a mesa… abra o Bridge no PC da mixagem.'
+                  : 'Sem digitar nada: aceite este receptor no PC da mixagem.'}
+              </span>
+              {b.pairing && b.pair_pin && (
+                <span className="mono" style={{ fontSize: '1.8rem', letterSpacing: '0.25em' }}>{b.pair_pin}</span>
+              )}
+            </div>
+          )}
+
           <div className="row">
             <label className="field" style={{ flex: 2 }}>
-              Código da rede (mesmo do PC de Mixagem)
+              Ou digite o código da rede (mesmo do PC de Mixagem)
               <input
                 className="input"
                 type="password"
