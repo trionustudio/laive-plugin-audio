@@ -8,7 +8,7 @@ O comando `cargo run --locked -p laive-installer` executa o empacotador Windows.
 
 ## macOS
 
-`installer/build-macos-pkg.sh` empacota o servidor universal, o launcher, o painel e o driver HAL. A geração para release exige as identidades de assinatura e o acesso de notarização da Apple.
+`installer/build-macos-pkg.sh` empacota o servidor universal, o launcher, o painel e o driver HAL. O launcher (`installer/LaiveAudioDriverLauncher.m`) inicia o motor e mostra o painel em uma janela nativa com `WKWebView`. Links externos abrem no navegador, e o painel remoto HTTPS também. A geração para release exige as identidades de assinatura e o acesso de notarização da Apple.
 
 ## Release
 

@@ -1,4 +1,4 @@
-//! Janela desktop WebView2 para Windows. No macOS o instalador usa o navegador.
+//! Janela desktop WebView2 para Windows. No macOS a janela é o launcher nativo em installer/LaiveAudioDriverLauncher.m.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]

@@ -19,4 +19,4 @@ Aplicativo desktop nativo para Windows (`#![windows_subsystem = "windows"]`) que
      - `"min"` → `window.set_minimized(true)`
      - `"max"` → alterna `window.set_maximized(...)`
      - `"close"` → encerra o loop de eventos e fecha a janela.
-3. **Carregamento da UI:** abre o painel local após a verificação do motor. A configuração remota HTTPS usa o navegador do sistema para o login.
+3. **Carregamento da UI:** abre o painel local após a verificação do motor. A configuração remota HTTPS usa o navegador do sistema para o login. No macOS a janela vem do launcher nativo, descrito em `laive-installer.md`.

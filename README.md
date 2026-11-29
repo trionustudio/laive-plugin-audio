@@ -101,7 +101,7 @@ Baixe o instalador mais recente na página de **[Releases](https://github.com/tr
    - `/Applications/Laive Audio Driver.app`
    - `/Library/Audio/Plug-Ins/HAL/LaiveAudio.driver`
 3. Ao final, o instalador reinicia o `coreaudiod` para o macOS reconhecer o novo dispositivo de áudio.
-4. Abra o **Laive Audio Driver** na pasta Aplicativos.
+4. Abra o **Laive Audio Driver** na pasta Aplicativos. O app inicia o motor e abre o painel em uma janela própria. Se o painel remoto HTTPS estiver configurado, ele abre no navegador, para o login funcionar.
 
 **Aviso do Gatekeeper:** se o `.pkg` não for de uma release assinada e notarizada, o macOS bloqueia a abertura. Clique com o botão direito no arquivo e escolha **Abrir**, ou libere em *Ajustes do Sistema → Privacidade e Segurança → Abrir mesmo assim*.
 

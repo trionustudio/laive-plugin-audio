@@ -70,9 +70,9 @@ lipo "$APP_DIR/Contents/Resources/laive-server" -verify_arch arm64 x86_64
 chmod +x "$APP_DIR/Contents/Resources/laive-server"
 cp -R "$ROOT/ui/dist/." "$APP_DIR/Contents/Resources/ui/"
 
-# Launcher Mach-O para a identidade do app, diagnóstico e abertura do painel.
+# Launcher Mach-O: inicia o motor e mostra o painel em janela própria (WKWebView).
 clang -fobjc-arc -O2 -Wall -Wextra \
-  -arch arm64 -arch x86_64 -mmacosx-version-min=12.0 -framework AppKit \
+  -arch arm64 -arch x86_64 -mmacosx-version-min=12.0 -framework AppKit -framework WebKit \
   "$ROOT/installer/LaiveAudioDriverLauncher.m" -o "$APP_DIR/Contents/MacOS/LaiveAudioDriver"
 
 cat > "$APP_DIR/Contents/Info.plist" << EOF
