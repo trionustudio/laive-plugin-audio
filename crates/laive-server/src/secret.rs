@@ -88,7 +88,8 @@ pub fn unprotect(stored: &str) -> Option<String> {
     #[cfg(target_os = "macos")]
     if let Some(account) = stored.strip_prefix(KEYCHAIN_PREFIX) {
         uuid::Uuid::parse_str(account).ok()?;
-        return String::from_utf8(security_framework::passwords::generic_password(KEYCHAIN_SERVICE, account).ok()?).ok();
+        let options = security_framework::passwords::PasswordOptions::new_generic_password(KEYCHAIN_SERVICE, account);
+        return String::from_utf8(security_framework::passwords::generic_password(options).ok()?).ok();
     }
     None
 }
