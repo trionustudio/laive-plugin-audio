@@ -144,7 +144,8 @@ EOF
   PACKAGE_SIGN_ARGS=(--sign "$LAIVE_MACOS_INSTALLER_IDENTITY")
 fi
 
-pkgbuild "${PACKAGE_SIGN_ARGS[@]}" \
+# Bash 3.2 do macOS falha com `set -u` ao expandir array vazio: o `+` só expande quando há itens.
+pkgbuild ${PACKAGE_SIGN_ARGS[@]+"${PACKAGE_SIGN_ARGS[@]}"} \
   --root "$PAYLOAD" \
   --scripts "$SCRIPTS" \
   --identifier "com.laive.audio.installer" \
