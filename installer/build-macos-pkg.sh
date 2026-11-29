@@ -66,7 +66,7 @@ lipo -create \
   "$TARGET_DIR/aarch64-apple-darwin/release/laive-server" \
   "$TARGET_DIR/x86_64-apple-darwin/release/laive-server" \
   -output "$APP_DIR/Contents/Resources/laive-server"
-lipo -verify_arch arm64 x86_64 "$APP_DIR/Contents/Resources/laive-server"
+lipo "$APP_DIR/Contents/Resources/laive-server" -verify_arch arm64 x86_64
 chmod +x "$APP_DIR/Contents/Resources/laive-server"
 cp -R "$ROOT/ui/dist/." "$APP_DIR/Contents/Resources/ui/"
 
