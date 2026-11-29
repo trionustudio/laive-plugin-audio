@@ -1148,7 +1148,9 @@ mod tests {
         dest.stop.store(true, Ordering::Relaxed);
         dest.join.join().unwrap();
         // Cada pacote vai duas vezes, mas conta uma só: nada de "recebidos" em dobro.
-        assert!(src.packets >= 900 && dst.packets <= src.packets, "enviados {} recebidos {}", src.packets, dst.packets);
+        // O status de origem e de destino é publicado a cada 500 ms por threads distintas, então o destino pode estar
+        // alguns pacotes à frente; duplicação de verdade dobraria a contagem, muito além dos 10%.
+        assert!(src.packets >= 900 && dst.packets <= src.packets * 11 / 10, "enviados {} recebidos {}", src.packets, dst.packets);
         assert!(dst.packets >= 800, "recebidos {}", dst.packets);
         let out = dest.out.lock().unwrap();
         let left: Vec<f32> = out.iter().step_by(2).copied().collect();
@@ -1203,13 +1205,15 @@ mod tests {
         let (source, tx) = start_source(&c, 48_000).unwrap();
         stream_sine(&tx, 6);
         thread::sleep(Duration::from_millis(400));
+        let src = source.snapshot();
         source.stop();
         stop.store(true, Ordering::Relaxed);
         rx.join().unwrap();
         drain.join().unwrap();
+        let dst = status.lock().unwrap().clone();
 
         let (audio, starves) = &*played.lock().unwrap();
-        assert!(audio.len() > 5 * 48_000, "tocou {} frames", audio.len());
+        assert!(audio.len() > 5 * 48_000, "tocou {} frames; origem: {src:?}; destino: {dst:?}", audio.len());
         // shortcut: runner compartilhado do CI tem jitter de agendamento ausente na máquina local; revisar se ficar flaky fora do CI.
         let max_starves = if std::env::var_os("CI").is_some() { 30 } else { 2 };
         assert!(starves.len() <= max_starves, "a placa ficou sem áudio {} vezes", starves.len());
