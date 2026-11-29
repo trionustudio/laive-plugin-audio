@@ -611,8 +611,9 @@ impl AudioSink for OutputSink {
 
     fn consumer(&mut self, _now_us: u64) -> Option<ConsumerState> {
         let queued = self.queue.lock().ok()?.len() / 2;
-        // O callback da placa pede blocos pequenos; 240 frames (5 ms) + a folga do motor ≈ 10 ms.
-        Some(ConsumerState { queued_frames: queued, block_frames: 240 })
+        // O `cpal` abre a saída com o buffer padrão da placa (512 frames no CoreAudio, ~10,7 ms) e o laço do motor
+        // pode demorar ~10 ms entre passos quando o macOS agrupa timers: a reserva cobre 1024 frames (+256 de folga).
+        Some(ConsumerState { queued_frames: queued, block_frames: 1024 })
     }
 }
 
