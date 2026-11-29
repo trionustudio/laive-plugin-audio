@@ -1,0 +1,10 @@
+[package]
+name = "laive-x32"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rosc = "0.10"
+tokio.workspace = true
+tracing.workspace = true
+thiserror.workspace = true

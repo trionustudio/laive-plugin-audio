@@ -1,0 +1,7 @@
+[package]
+name = "laive-dsp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+laive-core = { path = "../laive-core" }
