@@ -14,6 +14,8 @@ jobs:
   windows:
     name: Windows x64 (.exe + ASIO)
     runs-on: windows-2025
+    env:
+      SIGNED: ${{ secrets.LAIVE_WINDOWS_PFX_BASE64 != '' && secrets.LAIVE_WINDOWS_PFX_PASSWORD != '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -28,11 +30,13 @@ jobs:
           rustup target add x86_64-pc-windows-msvc
       - name: Testar workspace em checkout limpo
         run: cargo test --workspace --all-targets --locked
-      - name: Empacotar para Windows
-        if: github.ref_type != 'tag'
-        run: ./installer/build-installer.ps1
+      - name: Empacotar para Windows (sem assinatura)
+        if: github.ref_type != 'tag' || env.SIGNED != 'true'
+        run: |
+          $expected = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME.Substring(1) } else { '' }
+          ./installer/build-installer.ps1 -ExpectedVersion $expected
       - name: Empacotar e assinar release Windows
-        if: github.ref_type == 'tag'
+        if: github.ref_type == 'tag' && env.SIGNED == 'true'
         env:
           LAIVE_WINDOWS_PFX: ${{ secrets.LAIVE_WINDOWS_PFX_BASE64 }}
           LAIVE_WINDOWS_PASSWORD: ${{ secrets.LAIVE_WINDOWS_PFX_PASSWORD }}
@@ -63,6 +67,8 @@ jobs:
   macos:
     name: macOS Universal (.pkg + CoreAudio HAL)
     runs-on: macos-latest
+    env:
+      SIGNED: ${{ secrets.LAIVE_MACOS_P12_BASE64 != '' && secrets.LAIVE_MACOS_P12_PASSWORD != '' && secrets.LAIVE_NOTARY_KEY_BASE64 != '' && secrets.LAIVE_MACOS_APP_IDENTITY != '' && secrets.LAIVE_MACOS_INSTALLER_IDENTITY != '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -76,11 +82,13 @@ jobs:
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - name: Testar workspace em checkout limpo
         run: cargo test --workspace --all-targets --locked
-      - name: Empacotar para macOS
-        if: github.ref_type != 'tag'
-        run: bash installer/build-macos-pkg.sh
+      - name: Empacotar para macOS (assinatura ad-hoc)
+        if: github.ref_type != 'tag' || env.SIGNED != 'true'
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then export LAIVE_EXPECT_VERSION="${GITHUB_REF_NAME#v}"; fi
+          bash installer/build-macos-pkg.sh
       - name: Empacotar, assinar e notarizar release macOS
-        if: github.ref_type == 'tag'
+        if: github.ref_type == 'tag' && env.SIGNED == 'true'
         env:
           LAIVE_MACOS_APP_IDENTITY: ${{ secrets.LAIVE_MACOS_APP_IDENTITY }}
           LAIVE_MACOS_INSTALLER_IDENTITY: ${{ secrets.LAIVE_MACOS_INSTALLER_IDENTITY }}
@@ -126,6 +134,8 @@ jobs:
     needs: [windows, macos]
     permissions:
       contents: write
+    env:
+      SIGNED: ${{ secrets.LAIVE_WINDOWS_PFX_BASE64 != '' && secrets.LAIVE_WINDOWS_PFX_PASSWORD != '' && secrets.LAIVE_MACOS_P12_BASE64 != '' && secrets.LAIVE_MACOS_P12_PASSWORD != '' && secrets.LAIVE_NOTARY_KEY_BASE64 != '' && secrets.LAIVE_MACOS_APP_IDENTITY != '' && secrets.LAIVE_MACOS_INSTALLER_IDENTITY != '' }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -141,5 +151,22 @@ jobs:
           macos="release/LaiveAudioDriver-${version}-macOS.pkg"
           test -s "$windows"
           test -s "$macos"
+          flags=(--verify-tag --generate-notes)
+          notes="release/NOTES.md"
+          if [ "$SIGNED" = true ]; then
+            : > "$notes"
+          else
+            flags+=(--prerelease)
+            cat > "$notes" <<'NOTES'
+          ## Pré-release sem assinatura de código
+
+          Estes instaladores ainda não têm certificado Developer ID (macOS) nem assinatura de código (Windows). O sistema vai exibir um aviso de segurança na primeira execução.
+
+          - **Windows:** no SmartScreen, clique em *Mais informações* e depois em *Executar assim mesmo*.
+          - **macOS:** clique com o botão direito no `.pkg`, escolha *Abrir* e confirme. Se for preciso, libere em *Ajustes do Sistema, Privacidade e Segurança, Abrir mesmo assim*.
+
+          Guia completo de instalação e configuração no [README](https://github.com/${{ github.repository }}#instalação).
+          NOTES
+          fi
           gh release create "$GITHUB_REF_NAME" "$windows" "$macos" \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+            --repo "$GITHUB_REPOSITORY" --notes-file "$notes" "${flags[@]}"
