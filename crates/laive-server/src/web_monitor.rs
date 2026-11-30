@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket};
+use laive_core::model::BridgeContent;
 use serde::Deserialize;
 use tokio::sync::broadcast;
 
@@ -15,6 +16,7 @@ use crate::auth::Auth;
 pub const HEADER_BYTES: usize = 8;
 pub const FLAG_SOLO_ACTIVE: u8 = 0x01;
 pub const FLAG_IS_CUE: u8 = 0x02;
+pub const FLAG_UNAVAILABLE: u8 = 0x04;
 
 /// Bloco publicado pelo laço DSP a cada tick (5 ms ou 20 ms).
 #[derive(Clone, Debug)]
@@ -71,10 +73,8 @@ impl WebMonitorHub {
         sample_rate: u32,
         seq: u16,
         solo_active: bool,
-        master_l: &[f32],
-        master_r: &[f32],
-        cue_l: &[f32],
-        cue_r: &[f32],
+        (master_l, master_r): (&[f32], &[f32]),
+        (cue_l, cue_r): (&[f32], &[f32]),
     ) {
         if !self.has_listeners() {
             return;
@@ -89,6 +89,25 @@ impl WebMonitorHub {
             sample_rate,
             seq,
             solo_active,
+            master_pcm,
+            cue_pcm,
+        }));
+    }
+
+    pub fn publish_bridge(&self, sample_rate: u32, seq: u16, content: BridgeContent, pcm: &[f32]) {
+        if !self.has_listeners() {
+            return;
+        }
+        let samples = pcm.as_chunks::<2>().0.iter().flatten().map(|&sample| f32_to_i16(sample)).collect();
+        let (master_pcm, cue_pcm) = match content {
+            BridgeContent::Master => (samples, Vec::new()),
+            BridgeContent::Cue => (Vec::new(), samples),
+            BridgeContent::Inputs => return,
+        };
+        let _ = self.tx.send(Arc::new(MonitorChunk {
+            sample_rate,
+            seq,
+            solo_active: content == BridgeContent::Cue,
             master_pcm,
             cue_pcm,
         }));
@@ -127,7 +146,13 @@ pub fn encode_packet(chunk: &MonitorChunk, mode: MonitorMode) -> Vec<u8> {
         flags |= FLAG_IS_CUE;
     }
 
-    let mut buf = Vec::with_capacity(HEADER_BYTES + pcm.len() * 2);
+    let pcm_bytes = if pcm.is_empty() {
+        flags |= FLAG_UNAVAILABLE;
+        chunk.master_pcm.len().max(chunk.cue_pcm.len()) * 2
+    } else {
+        pcm.len() * 2
+    };
+    let mut buf = Vec::with_capacity(HEADER_BYTES + pcm_bytes);
     buf.push(flags);
     buf.push(2u8); // stereo
     buf.extend_from_slice(&chunk.sample_rate.to_le_bytes());
@@ -135,6 +160,7 @@ pub fn encode_packet(chunk: &MonitorChunk, mode: MonitorMode) -> Vec<u8> {
     for &s in pcm {
         buf.extend_from_slice(&s.to_le_bytes());
     }
+    buf.resize(HEADER_BYTES + pcm_bytes, 0);
     buf
 }
 
@@ -193,6 +219,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bridge_cue_is_unavailable_as_master() {
+        let hub = WebMonitorHub::new();
+        let mut receiver = hub.subscribe();
+        hub.publish_bridge(48_000, 1, BridgeContent::Cue, &[0.5, -0.5]);
+        let chunk = receiver.try_recv().unwrap();
+        let master = encode_packet(&chunk, MonitorMode::Master);
+        assert_ne!(master[0] & FLAG_UNAVAILABLE, 0);
+        assert!(master[HEADER_BYTES..].iter().all(|&byte| byte == 0));
+        for mode in [MonitorMode::Auto, MonitorMode::Cue] {
+            let cue = encode_packet(&chunk, mode);
+            assert_ne!(cue[0] & FLAG_IS_CUE, 0);
+            assert_eq!(cue[0] & FLAG_UNAVAILABLE, 0);
+            assert_ne!(cue[HEADER_BYTES..], master[HEADER_BYTES..]);
+        }
+    }
+
+    #[test]
     fn encode_packet_selects_master_or_cue_by_mode() {
         let chunk = MonitorChunk {
             sample_rate: 48_000,
@@ -226,11 +269,11 @@ mod tests {
     fn hub_skips_work_without_listeners_and_broadcasts_with_listener() {
         let hub = WebMonitorHub::new();
         assert!(!hub.has_listeners());
-        hub.publish(48_000, 1, false, &[0.5], &[-0.5], &[0.0], &[0.0]);
+        hub.publish(48_000, 1, false, (&[0.5], &[-0.5]), (&[0.0], &[0.0]));
 
         let mut rx = hub.subscribe();
         assert!(hub.has_listeners());
-        hub.publish(48_000, 2, true, &[0.25], &[-0.25], &[0.75], &[-0.75]);
+        hub.publish(48_000, 2, true, (&[0.25], &[-0.25]), (&[0.75], &[-0.75]));
         let received = rx.try_recv().unwrap();
         assert_eq!(received.seq, 2);
         assert!(received.solo_active);

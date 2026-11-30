@@ -767,6 +767,8 @@ unsafe extern "system" fn cf_lock_server(_this: *mut ClassFactory, _lock: i32) -
     S_OK
 }
 
+/// # Safety
+/// Called by the Windows loader. On process attach, `hinst` must be this DLL's valid module handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn DllMain(hinst: HMODULE, reason: u32, _reserved: *mut c_void) -> i32 {
     if reason == 1 {
@@ -775,6 +777,9 @@ pub unsafe extern "system" fn DllMain(hinst: HMODULE, reason: u32, _reserved: *m
     1
 }
 
+/// # Safety
+/// Non-null `rclsid` and `riid` must point to readable GUIDs and `ppv` to writable storage
+/// for a COM interface pointer. The caller owns the returned COM reference on success.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn DllGetClassObject(
     rclsid: *const GUID,
@@ -791,6 +796,8 @@ pub unsafe extern "system" fn DllGetClassObject(
     }
 }
 
+/// # Safety
+/// The caller must keep this module loaded through the call and follow COM unload rules.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn DllCanUnloadNow() -> HRESULT {
     if DLL_REF_COUNT.load(Ordering::Acquire) == 0 {
@@ -824,6 +831,8 @@ fn reg_set_str(root: HKEY, subkey: &str, name: Option<&str>, value: &str) -> boo
     ok
 }
 
+/// # Safety
+/// Call after the loader has initialized this DLL's module handle, in the process performing registration.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn DllRegisterServer() -> HRESULT {
     let mut path_buf = [0u8; 512];
@@ -843,6 +852,8 @@ pub unsafe extern "system" fn DllRegisterServer() -> HRESULT {
     if ok { S_OK } else { E_NOINTERFACE }
 }
 
+/// # Safety
+/// The caller must keep this module loaded through the call and intend to remove its COM and ASIO registration.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn DllUnregisterServer() -> HRESULT {
     if let Ok(k) = CString::new(format!("CLSID\\{CLSID_STR}")) {

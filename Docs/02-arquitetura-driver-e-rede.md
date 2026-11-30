@@ -31,7 +31,7 @@ O **Laive Áudio Driver** separa o **Motor de Áudio (`laive-server` + `laive-ds
 | Plataforma | Tecnologia do Driver | Nome no OBS / vMix | Implementação e Observações |
 | :--- | :--- | :--- | :--- |
 | **Windows (Pro / Baixa Latência)** | **ASIO 2.3 (User-Mode COM DLL x64)** | `Laive Audio ASIO` | Implementado em Rust (`crates/laive-asio-win`, CLSID `{7B92D4E1-4A12-4F8E-9C31-6A55D821E401}`). Lê `Local\LaiveAudioShmV1` em `Float32LSB` @ 48 kHz e publica `read_index` a cada bloco lido. Registrado via `regsvr32`. |
-| **macOS** | **CoreAudio `AudioServerPlugIn` (HAL)** | `Laive Audio` | Base em `drivers/macos-coreaudio`. Roda no espaço do `coreaudiod` lendo `/laive_audio_v1` (POSIX Shared Memory). |
+| **macOS** | **CoreAudio `AudioServerPlugIn` (HAL)** | `Laive Audio` | Base em `drivers/macos-coreaudio`. Roda no espaço do `coreaudiod` lendo `/laive_audio_pcm_v2` (POSIX Shared Memory). |
 | **Windows (Padrão Sistema — Fallback)** | **CPAL / WASAPI Output** | Dispositivo de saída selecionado | O `laive-server` também entrega o Master simultaneamente para a saída CPAL configurada (ex.: fone local ou cabo virtual). |
 
 ---

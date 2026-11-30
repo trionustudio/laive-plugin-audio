@@ -12,7 +12,7 @@ use std::f32::consts::{FRAC_1_SQRT_2, TAU};
 use limiter::Limiter;
 use loudness::LoudnessMeter;
 use laive_core::model::{
-    ChannelRole, CompIntensity, LoudnessMetrics, MeterFrame, MixerState, MAX_CHANNELS,
+    ChannelRole, CompIntensity, MeterFrame, MixerState, MAX_CHANNELS,
 };
 use spectrum::SpectrumAnalyzer;
 
@@ -49,7 +49,21 @@ pub struct DspMixResult {
     pub meters: MeterFrame,
 }
 
+impl DspMixResult {
+    pub fn with_capacity(frames: usize) -> Self {
+        Self {
+            master_l: Vec::with_capacity(frames),
+            master_r: Vec::with_capacity(frames),
+            cue_l: Vec::with_capacity(frames),
+            cue_r: Vec::with_capacity(frames),
+            meters: MeterFrame::master_only(-90.0, -90.0),
+        }
+    }
+}
+
 pub struct LiveAudioEngine {
+    reverb_input: Vec<f32>,
+    delay_input: Vec<f32>,
     sample_rate: f32,
     channel_dsp: Vec<ChannelDspState>,
     delay_line_l: Vec<f32>,
@@ -71,7 +85,10 @@ impl LiveAudioEngine {
     pub fn new(sample_rate: u32) -> Self {
         let sr = sample_rate as f32;
         let max_delay_samples = (sr * 0.35) as usize; // até 350ms de Lip-Sync Delay
+        let block_capacity = sample_rate as usize / 50;
         Self {
+            reverb_input: Vec::with_capacity(block_capacity),
+            delay_input: Vec::with_capacity(block_capacity),
             sample_rate: sr,
             channel_dsp: vec![
                 ChannelDspState {
@@ -103,17 +120,27 @@ impl LiveAudioEngine {
 
     /// Processa um bloco de 32 canais mono -> Master ST (para OBS/vMix) + Cue/PFL (para Técnico).
     pub fn process_block(&mut self, inputs: &[Vec<f32>], state: &MixerState) -> DspMixResult {
+        let mut output = DspMixResult::with_capacity(inputs.first().map_or(0, Vec::len));
+        self.process_block_into(inputs, state, &mut output);
+        output
+    }
+
+    /// Reutiliza os buffers do chamador e os buffers de efeitos do motor.
+    pub fn process_block_into(&mut self, inputs: &[Vec<f32>], state: &MixerState, output: &mut DspMixResult) {
         let frames = inputs.first().map_or(0, Vec::len);
-        let mut master_l = vec![0.0_f32; frames];
-        let mut master_r = vec![0.0_f32; frames];
-        let mut cue_l = vec![0.0_f32; frames];
-        let mut cue_r = vec![0.0_f32; frames];
-        let mut channels_db = vec![-60.0_f32; MAX_CHANNELS];
+        let DspMixResult { master_l, master_r, cue_l, cue_r, meters } = output;
+        let reverb_input = &mut self.reverb_input;
+        let delay_input = &mut self.delay_input;
+        for buffer in [&mut *master_l, &mut *master_r, &mut *cue_l, &mut *cue_r, &mut *reverb_input, &mut *delay_input] {
+            buffer.resize(frames, 0.0);
+            buffer.fill(0.0);
+        }
+        let channels_db = &mut meters.channels_db;
+        channels_db.resize(MAX_CHANNELS, -60.0);
+        channels_db.fill(-60.0);
 
         let any_solo = state.any_solo_active();
         let monitor_gain = db_to_gain(state.master.monitor_pfl_db);
-        let mut reverb_input = vec![0.0; frames];
-        let mut delay_input = vec![0.0; frames];
 
         // 1) Calcula envelopes por canal para Automixer de fala e Auto-Ducking
         let mut preacher_energy = 0.0_f32;
@@ -365,7 +392,7 @@ impl LiveAudioEngine {
         }
 
         // Mede a saída final (depois do limiter e do lip-sync), que é o que vai para a live.
-        self.loudness.process(&master_l, &master_r);
+        self.loudness.process(master_l, master_r);
         let m = self.loudness.reading();
         let dt = frames as f32 / self.sample_rate;
 
@@ -387,39 +414,43 @@ impl LiveAudioEngine {
             self.history_60s.push_back(m.short_term_lufs);
         }
 
-        let spectrum_db = self.spectrum.analyze();
-
-        DspMixResult {
-            master_l,
-            master_r,
-            cue_l,
-            cue_r,
-            meters: MeterFrame {
-                channels_db,
-                fx1_db: gain_to_db(fx1_acc),
-                fx2_db: gain_to_db(fx2_acc),
-                master_l_db: gain_to_db(peak_l),
-                master_r_db: gain_to_db(peak_r),
-                pfl_active: any_solo,
-                loudness: LoudnessMetrics {
-                    short_term_lufs: m.short_term_lufs,
-                    momentary_lufs: m.momentary_lufs,
-                    integrated_lufs: m.integrated_lufs,
-                    true_peak_dbtp: m.true_peak_hold_dbtp,
-                    history_60s: self.history_60s.iter().copied().collect(),
-                    lra: m.lra,
-                    true_peak_window_dbtp: m.true_peak_window_dbtp,
-                    correlation: m.correlation,
-                },
-                spectrum_db,
-            },
-        }
+        self.spectrum.analyze_into(&mut meters.spectrum_db);
+        meters.fx1_db = gain_to_db(fx1_acc);
+        meters.fx2_db = gain_to_db(fx2_acc);
+        meters.master_l_db = gain_to_db(peak_l);
+        meters.master_r_db = gain_to_db(peak_r);
+        meters.pfl_active = any_solo;
+        meters.loudness.short_term_lufs = m.short_term_lufs;
+        meters.loudness.momentary_lufs = m.momentary_lufs;
+        meters.loudness.integrated_lufs = m.integrated_lufs;
+        meters.loudness.true_peak_dbtp = m.true_peak_hold_dbtp;
+        meters.loudness.history_60s.clear();
+        meters.loudness.history_60s.extend(self.history_60s.iter().copied());
+        meters.loudness.lra = m.lra;
+        meters.loudness.true_peak_window_dbtp = m.true_peak_window_dbtp;
+        meters.loudness.correlation = m.correlation;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reuses_output_buffers_across_block_sizes() {
+        let state = MixerState::default_church_setup();
+        let mut engine = LiveAudioEngine::new(48_000);
+        let mut output = DspMixResult::with_capacity(960);
+        let master = output.master_l.as_ptr();
+        let cue = output.cue_l.as_ptr();
+        for frames in [960, 240, 960] {
+            engine.process_block_into(&[vec![0.0; frames]], &state, &mut output);
+            assert_eq!(output.master_l.as_ptr(), master);
+            assert_eq!(output.cue_l.as_ptr(), cue);
+            assert_eq!(output.master_l, vec![0.0; frames]);
+            assert_eq!(output.cue_l, vec![0.0; frames]);
+        }
+    }
 
     #[test]
     fn engine_mixes_and_isolates_pfl() {

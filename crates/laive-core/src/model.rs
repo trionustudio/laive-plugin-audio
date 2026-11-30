@@ -385,6 +385,7 @@ pub struct BridgeStatus {
 /// Receptor que pediu pareamento: a fonte mostra nome e IP para o usuário aceitar ou recusar.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairRequest {
+    pub request_id: String,
     pub name: String,
     pub ip: String,
     /// PIN de conferência: precisa ser igual ao que o receptor mostra.
@@ -631,6 +632,15 @@ impl MixerState {
                 monitor_pfl_db: self.master.monitor_pfl_db,
                 ..snap.master.clone()
             };
+        }
+    }
+
+    pub fn apply_legacy_scene(&mut self, scene: &ScenePreset) {
+        for (channel, &fader) in self.channels.iter_mut().zip(&scene.channel_faders_db) {
+            channel.fader_db = fader;
+        }
+        for (channel, &mute) in self.channels.iter_mut().zip(&scene.channel_mutes) {
+            channel.mute = mute;
         }
     }
 

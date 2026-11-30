@@ -86,6 +86,7 @@ X32 ──USB──► Mac A  ────────────────�
 | --- | --- |
 | Porta de áudio do Bridge | **UDP 7321** (padrão) |
 | Porta de descoberta | **UDP 7322** |
+| Porta de pareamento | **UDP 7323** |
 | Painel local | TCP 7320, **só em `127.0.0.1`** (não é exposto na rede) |
 | Banda das 32 entradas | cerca de 37 Mbps (só no modo de motor remoto, seção 19) |
 | Banda do Master estéreo | muito baixa, bem abaixo de 5 Mbps |
@@ -166,6 +167,8 @@ Na primeira execução, escolha **Técnico de Som, Estação de Mixagem**.
 5. **Código da rede:** clique em **Gerar código** (16 caracteres aleatórios) e **anote**. O mesmo código vai nos dois Macs. Regras: de 16 a 128 caracteres.
 6. **Porta de áudio (UDP):** deixe o padrão `7321`.
 7. Clique em **Iniciar Bridge**.
+
+Para parear, inicie a busca no Destino e confira o mesmo PIN de quatro dígitos nas duas telas antes de aceitar na Fonte. Se UDP 7323 estiver indisponível, use a configuração manual com o código de rede e o stream da Fonte.
 
 A Fonte só envia áudio a quem se inscrever. O Mac A continua entregando ao driver, à saída local e à gravação.
 
@@ -571,7 +574,7 @@ Fonte com conteúdo **Cue / PFL (fone do técnico)** e Destino na máquina do fo
 | Teto do limiter | −1,0 dBTP |
 | Latência do motor | 20 ms (ou 5 ms) |
 | Porta do painel | TCP 7320 (somente local) |
-| Portas do Bridge | UDP 7321 (áudio) e 7322 (descoberta) |
+| Portas do Bridge | UDP 7321 (áudio), 7322 (descoberta) e 7323 (pareamento) |
 | Porta OSC da X32 | UDP 10023 |
 | Código do Bridge | 16 a 128 caracteres |
 | Delay de sincronia | 0 a 300 ms |

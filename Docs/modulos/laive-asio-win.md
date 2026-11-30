@@ -25,5 +25,5 @@ Implementação do driver virtual **ASIO 2.3 COM DLL (x64)** em Rust para Window
 
 Contém os contratos compartilhados e as bases de drivers nativos C/C++:
 - **`drivers/shared/laive_shm.h`:** cabeçalho C definindo a struct `LaiveSharedAudioRing`, constantes (`LAIVE_SHM_MAGIC`, `LAIVE_RING_FRAMES = 4096`, `LAIVE_CHANNELS = 2`) e regras do consumidor/produtor.
-- **`drivers/macos-coreaudio/`:** base e instruções do plugin **CoreAudio HAL (`AudioServerPlugIn`)** para macOS (`LaiveAudio.driver` em `/Library/Audio/Plug-Ins/HAL/`), consumindo `/laive_audio_v1`.
+- **`drivers/macos-coreaudio/`:** base e instruções do plugin **CoreAudio HAL (`AudioServerPlugIn`)** para macOS (`LaiveAudio.driver` em `/Library/Audio/Plug-Ins/HAL/`), consumindo `/laive_audio_pcm_v2`.
 - **`drivers/windows-asio/`:** base CMake/C++ alternativa com Steinberg ASIO SDK (substituída na distribuição Windows atual pela implementação nativa em Rust `laive-asio-win`).

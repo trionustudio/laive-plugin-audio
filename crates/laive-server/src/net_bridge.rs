@@ -525,7 +525,7 @@ struct ShmSink {
 impl ShmSink {
     const INACTIVE_AFTER_US: u64 = 500_000;
 
-    fn new(writer: ShmAudioWriter, tap: DestinationTap) -> Self {
+    fn new(mut writer: ShmAudioWriter, tap: DestinationTap) -> Self {
         let last_read = writer.indices().1;
         Self { writer, tap, last_read, last_change_us: 0, active: false, deltas: VecDeque::new() }
     }
@@ -963,14 +963,48 @@ mod tests {
         // O UDP em loopback do Windows chega a perder alguns pacotes; o destino oculta o que falta.
         assert!(dst.loss_percent < 10.0, "perda em loopback: {}", dst.loss_percent);
 
-        let out = dest.out.lock().unwrap();
+        assert!(dest.out.lock().unwrap().iter().any(|&sample| sample.abs() > 0.1));
+    }
+
+    #[test]
+    fn udp_pcm_preserves_frequency_level_and_continuity() {
+        let receiver = udp_socket("127.0.0.1:0".parse().unwrap()).unwrap();
+        receiver.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let sender = udp_socket("127.0.0.1:0".parse().unwrap()).unwrap();
+        let to = receiver.local_addr().unwrap();
+        let key = BridgeKey::from_code("culto-2024");
+        let mut pacer = Pacer::new(key.clone(), 48_000, 1, 2, SampleFormat::F32);
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let mut engine = DestinationEngine::new(CollectSink(out.clone()));
+        let clock = Instant::now();
+        let mut datagram = [0; 2048];
+
+        // Os datagramas passam pelo socket real. O relógio virtual preserva a cadência
+        // mesmo quando a thread do teste fica fora da CPU por vários milissegundos.
+        for packet in 0..1200u64 {
+            let now_us = packet * 2500;
+            let now = clock + Duration::from_micros(now_us);
+            let pcm = (packet * 120..(packet + 1) * 120)
+                .flat_map(|frame| {
+                    let sample = (2.0 * std::f64::consts::PI * 440.0 * frame as f64 / 48_000.0).sin() as f32 * 0.5;
+                    [sample, sample]
+                })
+                .collect::<Vec<_>>();
+            pacer.push_block(&pcm, now);
+            sender.send_to(&pacer.pop_due(now).unwrap(), to).unwrap();
+            let size = receiver.recv(&mut datagram).unwrap();
+            assert!(engine.on_packet(BridgePacket::decode(&datagram[..size], &key).unwrap(), now_us));
+            engine.step(now_us);
+        }
+        let stats = engine.stats(3_000_000).jitter;
+        assert_eq!((stats.received, stats.lost, stats.underruns), (1200, 0, 0));
+
+        let out = out.lock().unwrap();
         let left: Vec<f32> = out.iter().step_by(2).copied().collect();
-        // Janela de 1 s no meio da transmissão (antes dela vêm o silêncio da partida).
         let tail = &left[48_000..2 * 48_000];
         let crossings = tail.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
         assert!((340..=450).contains(&crossings),
-            "440 Hz esperado, cruzamentos/s = {crossings}; enviados={}, recebidos={}, perdidos={}, underruns={}",
-            src.packets, dst.packets, dst.lost, dst.underruns);
+            "440 Hz esperado, cruzamentos/s = {crossings}; {stats:?}");
         let max_step = tail.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
         assert!(max_step < 0.06, "clique no áudio recebido: {max_step}");
         let rms = (tail.iter().map(|v| v * v).sum::<f32>() / tail.len() as f32).sqrt();

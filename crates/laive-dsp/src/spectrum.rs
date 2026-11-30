@@ -43,9 +43,9 @@ impl SpectrumAnalyzer {
     }
 
     /// Bandas em dBFS, 1 casa decimal. Ataque instantâneo, queda de 2 dB por bloco.
-    pub fn analyze(&mut self) -> Vec<f32> {
-        let mut re = vec![0.0_f32; FFT_SIZE];
-        let mut im = vec![0.0_f32; FFT_SIZE];
+    pub fn analyze_into(&mut self, bands: &mut Vec<f32>) {
+        let mut re = [0.0_f32; FFT_SIZE];
+        let mut im = [0.0_f32; FFT_SIZE];
         let offset = FFT_SIZE - self.ring.len();
         for (i, &s) in self.ring.iter().enumerate() {
             re[offset + i] = s * self.window[offset + i];
@@ -54,7 +54,10 @@ impl SpectrumAnalyzer {
 
         // Amplitude de um seno de pico A vira A (janela Hann: soma = N/2).
         let scale = 4.0 / FFT_SIZE as f32;
-        let amp: Vec<f32> = (0..=FFT_SIZE / 2).map(|k| re[k].hypot(im[k]) * scale).collect();
+        for (real, imag) in re[..=FFT_SIZE / 2].iter_mut().zip(&im) {
+            *real = real.hypot(*imag) * scale;
+        }
+        let amp = &re[..=FFT_SIZE / 2];
         let df = self.sample_rate / FFT_SIZE as f32;
         let ratio = (F_MAX / F_MIN).powf(1.0 / BANDS as f32);
 
@@ -75,7 +78,8 @@ impl SpectrumAnalyzer {
             let prev = self.smooth[b];
             self.smooth[b] = if db > prev { db } else { (prev - 2.0).max(db) };
         }
-        self.smooth.iter().map(|v| (v * 10.0).round() / 10.0).collect()
+        bands.clear();
+        bands.extend(self.smooth.iter().map(|v| (v * 10.0).round() / 10.0));
     }
 }
 
@@ -129,7 +133,8 @@ mod tests {
             .map(|i| 0.5 * (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / sr).sin())
             .collect();
         an.push(&tone);
-        let bands = an.analyze();
+        let mut bands = Vec::new();
+        an.analyze_into(&mut bands);
 
         let (peak_band, peak_db) = bands
             .iter()

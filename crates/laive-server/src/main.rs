@@ -135,12 +135,12 @@ async fn main() {
         .expect("Falha ao abrir porta HTTP/WebSocket 7320");
 
     let mut initial_mixer = MixerState::default_church_setup();
-    store::apply_user_data(&mut initial_mixer);
     // Cenas de fábrica nascem sem foto: dá a elas o mix inicial para escopo, fade e "alterada" funcionarem.
     let base = initial_mixer.capture_snapshot();
     for sc in initial_mixer.scenes.iter_mut().filter(|s| s.snapshot.is_none()) {
         sc.snapshot = Some(base.clone());
     }
+    store::apply_user_data(&mut initial_mixer);
     match store::load_presets() {
         Some(saved) => initial_mixer.eq_presets = saved,
         None => {
@@ -486,7 +486,109 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     }
 }
 
+async fn apply_bridge_command(state: &AppState, cmd: ClientCommand) -> Option<ClientCommand> {
+    if !matches!(cmd,
+        ClientCommand::StartBridge { .. }
+            | ClientCommand::StopBridge
+            | ClientCommand::SetSubscription { .. }
+            | ClientCommand::PairSearch { .. }
+            | ClientCommand::PairAnswer { .. }
+    ) {
+        return Some(cmd);
+    }
+    let _operation = state.operations.lock().await;
+    if matches!(cmd, ClientCommand::StartBridge { .. } | ClientCommand::StopBridge)
+        && let Some(pairing) = &state.pairing
+    {
+        pairing.reset();
+    }
+    match cmd {
+        ClientCommand::StartBridge { role, content, peer_ip, peer_ip_b, port, code, stream_name } => {
+            // Fonte sem código: reaproveita o salvo (receptores já pareados continuam valendo) ou cria um.
+            let code = if code.trim().is_empty() && role == BridgeRole::Source {
+                store::load_bridge()
+                    .filter(|f| f.config.role == BridgeRole::Source)
+                    .map(|f| f.config.code)
+                    .filter(|c| !c.trim().is_empty())
+                    .unwrap_or_else(|| Uuid::new_v4().simple().to_string())
+            } else {
+                code
+            };
+            let mut config = net_bridge::BridgeConfig::new(role, content, &peer_ip, port, &code, &stream_name);
+            config.peer_ip_b = peer_ip_b.trim().to_string();
+            // O stream assinado antes continua valendo (o destino reassina pelo nome).
+            config.subscription = store::load_bridge().and_then(|f| f.config.subscription);
+            if let Err(error) = config.validate_new_code() {
+                report_command_error(state, error);
+                return None;
+            }
+            let started = start_bridge(state, config.clone()).await;
+            let save_error = if started {
+                store::save_bridge(&store::BridgeFile { enabled: true, config }).err()
+            } else {
+                None
+            };
+            publish_bridge_status(state).await;
+            if let Some(error) = save_error {
+                report_command_error(state, format!("A ponte está ativa, mas a configuração não foi gravada: {error}"));
+            }
+        }
+        ClientCommand::SetSubscription { name } => {
+            let name = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+            if let Some(handle) = state.bridge.lock().ok().as_deref().and_then(Option::as_ref) {
+                handle.set_subscription(name.clone());
+            }
+            if let Ok(mut current) = state.bridge_config.lock()
+                && let Some(config) = current.as_mut() {
+                    config.subscription = name.clone();
+                }
+            let save_error = store::load_bridge().and_then(|mut saved| {
+                saved.config.subscription = name;
+                store::save_bridge(&saved).err()
+            });
+            publish_bridge_status(state).await;
+            if let Some(error) = save_error {
+                report_command_error(state, format!("Não foi possível gravar a assinatura do Bridge: {error}"));
+            }
+        }
+        ClientCommand::StopBridge => {
+            let st = state.clone();
+            let _ = tokio::task::spawn_blocking(move || stop_bridge_sync(&st)).await;
+            let save_error = store::disable_bridge().err();
+            publish_bridge_status(state).await;
+            if let Some(error) = save_error {
+                report_command_error(state, format!("Não foi possível gravar a parada do Bridge: {error}"));
+            }
+        }
+        ClientCommand::PairSearch { enable } => {
+            match &state.pairing {
+                Some(p) if enable => p.search(),
+                Some(p) => p.cancel(),
+                None => report_command_error(state, "Pareamento indisponível: a porta de pareamento está ocupada.".to_string()),
+            }
+            publish_bridge_status(state).await;
+        }
+        ClientCommand::PairAnswer { request_id, accept } => {
+            if let Some(p) = &state.pairing {
+                let source = state.bridge_config.lock().ok().and_then(|c| c.clone()).filter(|c| c.role == BridgeRole::Source);
+                let result = match (accept, source) {
+                    (true, Some(c)) => p.accept(&request_id, &pairing::Payload { code: c.code, stream_name: c.stream_name, content: c.content }),
+                    (true, None) => Err("Inicie o Bridge como Fonte antes de aceitar o receptor.".to_string()),
+                    (false, _) => p.decline(&request_id),
+                };
+                if let Err(error) = result {
+                    report_command_error(state, error);
+                }
+            }
+            publish_bridge_status(state).await;
+        }
+        _ => unreachable!("comando de Bridge já selecionado"),
+    }
+    None
+}
+
 async fn apply_command(state: &AppState, cmd: ClientCommand) {
+    let Some(cmd) = apply_bridge_command(state, cmd).await else { return };
     // Comandos que mudam dados do usuário (cenas, bancos, nomes) vão para o disco.
     let persist = matches!(
         cmd,
@@ -514,9 +616,6 @@ async fn apply_command(state: &AppState, cmd: ClientCommand) {
             | ClientCommand::SetMachineProfile { .. }
             | ClientCommand::SetLocalMonitorFollowSolo { .. }
             | ClientCommand::ToggleRecording
-            | ClientCommand::StartBridge { .. }
-            | ClientCommand::StopBridge
-            | ClientCommand::SetSubscription { .. }
             | ClientCommand::ConnectConsole { .. }
     );
     let _operation = if needs_operation { Some(state.operations.lock().await) } else { None };
@@ -565,6 +664,12 @@ async fn apply_command(state: &AppState, cmd: ClientCommand) {
             refresh_audio_devices(&mut m.connection);
         }
         ClientCommand::ToggleRecording => {
+            if state.bridge_config.lock().is_ok_and(|config| {
+                config.as_ref().is_some_and(|c| c.role == BridgeRole::Destination && c.content == BridgeContent::Cue)
+            }) {
+                report_command_error(state, "Master indisponível para gravação: o Bridge recebe apenas Cue/PFL.".to_string());
+                return;
+            }
             let current = state.recorder.lock().ok().and_then(|mut slot| slot.take());
             let (path, error) = if let Some(recording) = current {
                 let result = tokio::task::spawn_blocking(move || recording.finish()).await;
@@ -597,93 +702,6 @@ async fn apply_command(state: &AppState, cmd: ClientCommand) {
             let mut m = state.mixer.write().await;
             m.connection.test_tone = !m.connection.test_tone;
         }
-        ClientCommand::StartBridge { role, content, peer_ip, peer_ip_b, port, code, stream_name } => {
-            // Fonte sem código: reaproveita o salvo (receptores já pareados continuam valendo) ou cria um.
-            let code = if code.trim().is_empty() && role == BridgeRole::Source {
-                store::load_bridge()
-                    .filter(|f| f.config.role == BridgeRole::Source)
-                    .map(|f| f.config.code)
-                    .filter(|c| !c.trim().is_empty())
-                    .unwrap_or_else(|| Uuid::new_v4().simple().to_string())
-            } else {
-                code
-            };
-            let mut config = net_bridge::BridgeConfig::new(role, content, &peer_ip, port, &code, &stream_name);
-            config.peer_ip_b = peer_ip_b.trim().to_string();
-            // O stream assinado antes continua valendo (o destino reassina pelo nome).
-            config.subscription = store::load_bridge().and_then(|f| f.config.subscription);
-            if let Err(error) = config.validate_new_code() {
-                report_command_error(state, error);
-                return;
-            }
-            let started = start_bridge(state, config.clone()).await;
-            let save_error = if started {
-                store::save_bridge(&store::BridgeFile { enabled: true, config }).err()
-            } else {
-                None
-            };
-            publish_bridge_status(state).await;
-            if let Some(error) = save_error {
-                report_command_error(state, format!("A ponte está ativa, mas a configuração não foi gravada: {error}"));
-            }
-            return;
-        }
-        ClientCommand::SetSubscription { name } => {
-            let name = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
-            if let Some(handle) = state.bridge.lock().ok().as_deref().and_then(Option::as_ref) {
-                handle.set_subscription(name.clone());
-            }
-            if let Ok(mut current) = state.bridge_config.lock()
-                && let Some(config) = current.as_mut() {
-                    config.subscription = name.clone();
-                }
-            let save_error = store::load_bridge().and_then(|mut saved| {
-                saved.config.subscription = name;
-                store::save_bridge(&saved).err()
-            });
-            publish_bridge_status(state).await;
-            if let Some(error) = save_error {
-                report_command_error(state, format!("Não foi possível gravar a assinatura do Bridge: {error}"));
-            }
-            return;
-        }
-        ClientCommand::StopBridge => {
-            let st = state.clone();
-            let _ = tokio::task::spawn_blocking(move || stop_bridge_sync(&st)).await;
-            let save_error = store::disable_bridge().err();
-            publish_bridge_status(state).await;
-            if let Some(error) = save_error {
-                report_command_error(state, format!("Não foi possível gravar a parada do Bridge: {error}"));
-            }
-            return;
-        }
-        ClientCommand::PairSearch { enable } => {
-            match &state.pairing {
-                Some(p) if enable => p.search(),
-                Some(p) => p.cancel(),
-                None => report_command_error(state, "Pareamento indisponível: a porta de pareamento está ocupada.".to_string()),
-            }
-            publish_bridge_status(state).await;
-            return;
-        }
-        ClientCommand::PairAnswer { accept } => {
-            if let Some(p) = &state.pairing {
-                let source = state.bridge_config.lock().ok().and_then(|c| c.clone()).filter(|c| c.role == BridgeRole::Source);
-                let result = match (accept, source) {
-                    (true, Some(c)) => p.accept(&pairing::Payload { code: c.code, stream_name: c.stream_name, content: c.content }),
-                    (true, None) => Err("Inicie o Bridge como Fonte antes de aceitar o receptor.".to_string()),
-                    (false, _) => {
-                        p.decline();
-                        Ok(())
-                    }
-                };
-                if let Err(error) = result {
-                    report_command_error(state, error);
-                }
-            }
-            publish_bridge_status(state).await;
-            return;
-        }
         ClientCommand::ConnectConsole {
             console_ip,
             bridge_mode,
@@ -697,6 +715,9 @@ async fn apply_command(state: &AppState, cmd: ClientCommand) {
                 }
             };
             let console_ip = console_ip.trim().to_string();
+            if let Some(pairing) = &state.pairing {
+                pairing.reset();
+            }
             // Trocar para USB/OSC desliga o Laive Bridge: os dois não dividem a memória compartilhada.
             if state.bridge.lock().is_ok_and(|b| b.is_some()) {
                 let st = state.clone();
@@ -943,50 +964,7 @@ async fn apply_command(state: &AppState, cmd: ClientCommand) {
                 ClientCommand::SetAutomation { automation } => {
                     m.automation = automation;
                 }
-                ClientCommand::RecallScene { scene_id } => {
-                    if let Some(scene) = m.scenes.iter().find(|s| s.id == scene_id).cloned() {
-                        if m.active_scene_id != scene.id {
-                            m.previous_scene_id = m.active_scene_id.clone();
-                        }
-                        m.active_scene_id = scene.id.clone();
-                        m.automation = scene.automation.clone();
-                        let fade_id = state.scene_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                        match &scene.snapshot {
-                            Some(snap) => {
-                                let before = m.fader_levels();
-                                let was_muted: Vec<bool> = m.channels.iter().map(|c| c.mute).collect();
-                                m.apply_snapshot(snap, &scene.scope);
-                                if scene.transition_ms > 0 && scene.scope.faders {
-                                    let target = m.fader_levels();
-                                    let late_mutes: Vec<usize> = m
-                                        .channels
-                                        .iter()
-                                        .enumerate()
-                                        .filter(|(i, c)| c.mute && !was_muted[*i])
-                                        .map(|(i, _)| i)
-                                        .collect();
-                                    // Faders voltam ao ponto de partida e descem/sobem no fade;
-                                    // canais que serão mutados só mutam no fim.
-                                    m.set_fader_levels(&before);
-                                    for &i in &late_mutes {
-                                        m.channels[i].mute = false;
-                                    }
-                                    spawn_scene_fade(state.clone(), fade_id, before, target, scene.transition_ms, late_mutes);
-                                }
-                            }
-                            None => {
-                                for (i, ch) in m.channels.iter_mut().enumerate() {
-                                    if let Some(&f) = scene.channel_faders_db.get(i) {
-                                        ch.fader_db = f;
-                                    }
-                                    if let Some(&mu) = scene.channel_mutes.get(i) {
-                                        ch.mute = mu;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                ClientCommand::RecallScene { scene_id } => recall_scene(state, &mut m, &scene_id),
                 ClientCommand::SaveScene { name, description } => {
                     let id = Uuid::new_v4().to_string();
                     let snapshot = Some(m.capture_snapshot());
@@ -1202,6 +1180,44 @@ fn spawn_console_heartbeat(state: AppState) {
     });
 }
 
+fn recall_scene(state: &AppState, m: &mut MixerState, scene_id: &str) {
+    if let Some(scene) = m.scenes.iter().find(|s| s.id == scene_id).cloned() {
+        if m.active_scene_id != scene.id {
+            m.previous_scene_id = m.active_scene_id.clone();
+        }
+        m.active_scene_id = scene.id.clone();
+        m.automation = scene.automation.clone();
+        let fade_id = state.scene_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        match &scene.snapshot {
+            Some(snap) => {
+                let before = m.fader_levels();
+                let was_muted: Vec<bool> = m.channels.iter().map(|c| c.mute).collect();
+                m.apply_snapshot(snap, &scene.scope);
+                if scene.transition_ms > 0 && scene.scope.faders {
+                    let target = m.fader_levels();
+                    let late_mutes: Vec<usize> = m
+                        .channels
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, c)| c.mute && !was_muted[*i])
+                        .map(|(i, _)| i)
+                        .collect();
+                    // Faders voltam ao ponto de partida e descem/sobem no fade;
+                    // canais que serão mutados só mutam no fim.
+                    m.set_fader_levels(&before);
+                    for &i in &late_mutes {
+                        m.channels[i].mute = false;
+                    }
+                    spawn_scene_fade(state.clone(), fade_id, before, target, scene.transition_ms, late_mutes);
+                }
+            }
+            None => {
+                m.apply_legacy_scene(&scene);
+            }
+        }
+    }
+}
+
 /// Fade dos faders entre cenas: passos de 40 ms, cancelado por uma troca mais nova.
 fn spawn_scene_fade(
     state: AppState,
@@ -1258,12 +1274,29 @@ fn spawn_scene_fade(
 
 /// Liga o Laive Bridge. `false` = não ligou (o motivo fica em `bridge_error`).
 async fn start_bridge(state: &AppState, config: net_bridge::BridgeConfig) -> bool {
+    let cue_only = config.role == BridgeRole::Destination && config.content == BridgeContent::Cue;
     let st = state.clone();
     let result = tokio::task::spawn_blocking(move || start_bridge_sync(&st, &config))
         .await
         .unwrap_or_else(|e| Err(format!("Falha interna ao ligar o Laive Bridge: {e}")));
     match result {
-        Ok(()) => true,
+        Ok(()) => {
+            if cue_only {
+                let recording = state.recorder.lock().ok().and_then(|mut slot| slot.take());
+                if let Some(recording) = recording {
+                    let result = tokio::task::spawn_blocking(move || recording.finish()).await;
+                    let mut mixer = state.mixer.write().await;
+                    mixer.connection.recording = false;
+                    mixer.connection.recording_file = None;
+                    mixer.connection.recording_error = Some(match result {
+                        Ok(Ok(())) => "Gravação encerrada: o Bridge recebe apenas Cue/PFL.".to_string(),
+                        Ok(Err(error)) => error,
+                        Err(error) => format!("Falha ao finalizar a gravação: {error}"),
+                    });
+                }
+            }
+            true
+        }
         Err(message) => {
             warn!("Laive Bridge não iniciou: {message}");
             if let Ok(mut e) = state.bridge_error.lock() {
@@ -1294,25 +1327,25 @@ fn start_bridge_sync(state: &AppState, config: &net_bridge::BridgeConfig) -> Res
     Ok(())
 }
 
+fn bridge_audio_tap(
+    hub: web_monitor::WebMonitorHub,
+    recorder: Arc<Mutex<Option<recording::Recording>>>,
+    content: BridgeContent,
+) -> net_bridge::DestinationTap {
+    let sequence = std::sync::atomic::AtomicU16::new(0);
+    Arc::new(move |pcm| {
+        if hub.has_listeners() {
+            let seq = sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            hub.publish_bridge(SAMPLE_RATE_HZ, seq, content, pcm);
+        }
+        if content == BridgeContent::Master {
+            send_recording(&recorder, || pcm.to_vec());
+        }
+    })
+}
+
 fn install_bridge(state: &AppState, config: &net_bridge::BridgeConfig) -> Result<(), String> {
     let mut rt = state.runtime.lock().map_err(|_| "Estado de áudio indisponível.".to_string())?;
-    let hub = state.monitor_hub.clone();
-    let recorder = state.recorder.clone();
-    let sequence = std::sync::atomic::AtomicU16::new(0);
-    let content = config.content;
-    let tap: net_bridge::DestinationTap = Arc::new(move |pcm| {
-        if hub.has_listeners() {
-            let mut left = Vec::with_capacity(pcm.len() / 2);
-            let mut right = Vec::with_capacity(pcm.len() / 2);
-            for frame in pcm.chunks_exact(2) {
-                left.push(frame[0]);
-                right.push(frame[1]);
-            }
-            let seq = sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            hub.publish(SAMPLE_RATE_HZ, seq, content == BridgeContent::Cue, &left, &right, &left, &right);
-        }
-        send_recording(&recorder, || pcm.to_vec());
-    });
     let handle = match config.role {
         BridgeRole::Source => {
             let (handle, tx) = net_bridge::start_source(config, SAMPLE_RATE_HZ)?;
@@ -1321,6 +1354,7 @@ fn install_bridge(state: &AppState, config: &net_bridge::BridgeConfig) -> Result
             handle
         }
         BridgeRole::Destination if config.content == BridgeContent::Cue => {
+            let tap = bridge_audio_tap(state.monitor_hub.clone(), state.recorder.clone(), BridgeContent::Cue);
             net_bridge::start_destination_cue(config, rt.output_queue.clone(), tap)?
         }
         BridgeRole::Destination if config.content == BridgeContent::Inputs => {
@@ -1329,6 +1363,7 @@ fn install_bridge(state: &AppState, config: &net_bridge::BridgeConfig) -> Result
         BridgeRole::Destination => {
             let writer = rt.shm_writer.take().ok_or_else(||
                 "A saída virtual não está disponível neste host.".to_string())?;
+            let tap = bridge_audio_tap(state.monitor_hub.clone(), state.recorder.clone(), BridgeContent::Master);
             match net_bridge::start_destination(config, writer, tap) {
                 Ok(handle) => handle,
                 Err((message, writer)) => {
@@ -1397,8 +1432,7 @@ fn bridge_snapshot(state: &AppState) -> BridgeStatus {
         status.pairing = p.searching();
         status.pair_pin = p.pin();
         if status.role == Some(BridgeRole::Source) && status.state != BridgeState::Error {
-            status.pair_request =
-                p.incoming().map(|(name, ip, pin)| laive_core::model::PairRequest { name, ip: ip.to_string(), pin });
+            status.pair_request = p.incoming();
         }
     }
     status
@@ -1406,7 +1440,8 @@ fn bridge_snapshot(state: &AppState) -> BridgeStatus {
 
 /// Destino recém-pareado: liga a ponte com o código recebido e já assina o stream da fonte.
 async fn apply_pairing(state: &AppState) {
-    let Some(payload) = state.pairing.as_ref().and_then(|p| p.take_granted()) else { return };
+    let Some(pairing) = &state.pairing else { return };
+    let Some((_operation, payload)) = pairing.take_granted_for_operation(&state.operations).await else { return };
     let mut config = net_bridge::BridgeConfig::new(
         BridgeRole::Destination,
         payload.content,
@@ -1571,6 +1606,9 @@ fn spawn_audio_loop(state: AppState, sample_rate: u32) {
         let mut capture_device = String::new();
         let mut ui_tick = 0u32;
         let mut monitor_seq = 0u16;
+        let max_frames = (sample_rate / 50) as usize;
+        let mut inputs = (0..MAX_CHANNELS).map(|_| Vec::with_capacity(max_frames)).collect::<Vec<_>>();
+        let mut result = laive_dsp::DspMixResult::with_capacity(max_frames);
         let mut monitor = Monitor::new();
         let started = std::time::Instant::now();
 
@@ -1594,8 +1632,18 @@ fn spawn_audio_loop(state: AppState, sample_rate: u32) {
                 }
                 continue;
             }
-            let mixer_snapshot = state.mixer.read().await.clone();
-            let want_ms = if mixer_snapshot.connection.engine_block_ms <= 5 { 5 } else { 20 };
+            let (want_ms, simulated_input) = {
+                let mixer = state.mixer.read().await;
+                let connection = &mixer.connection;
+                if capture_device != connection.input_device {
+                    capture_device.clone_from(&connection.input_device);
+                    capture = audio_io::CaptureReader::new();
+                }
+                (
+                    if connection.engine_block_ms <= 5 { 5 } else { 20 },
+                    connection.input_device == audio_io::SIM_INPUT_NAME,
+                )
+            };
             if want_ms != block_ms {
                 block_ms = want_ms;
                 frames = (u64::from(sample_rate) * u64::from(block_ms) / 1000) as usize;
@@ -1604,7 +1652,10 @@ fn spawn_audio_loop(state: AppState, sample_rate: u32) {
                 info!("Bloco do motor: {block_ms} ms");
             }
             phase += 0.12 * block_ms as f32 / 20.0;
-            let mut inputs = vec![vec![0.0_f32; frames]; MAX_CHANNELS];
+            for input in &mut inputs {
+                input.resize(frames, 0.0);
+                input.fill(0.0);
+            }
 
             let remote = state.remote_inputs.load(std::sync::atomic::Ordering::Acquire);
             let (queue, channels) = match state.runtime.lock() {
@@ -1621,13 +1672,9 @@ fn spawn_audio_loop(state: AppState, sample_rate: u32) {
                     }
                 }
             } else {
-                if capture_device != mixer_snapshot.connection.input_device {
-                    capture_device.clone_from(&mixer_snapshot.connection.input_device);
-                    capture = audio_io::CaptureReader::new();
-                }
                 capture.read(&queue, channels, frames, &mut inputs);
             }
-            if !remote && mixer_snapshot.connection.input_device == audio_io::SIM_INPUT_NAME {
+            if !remote && simulated_input {
                 for (ch_idx, buf) in inputs.iter_mut().enumerate() {
                     let activity =
                         ((phase * (0.35 + (ch_idx as f32 * 0.07))).sin() * 0.5 + 0.5).powf(2.0);
@@ -1645,21 +1692,22 @@ fn spawn_audio_loop(state: AppState, sample_rate: u32) {
                 }
             }
 
-            let result = {
-                let mut eng = state.engine.write().await;
-                eng.process_block(&inputs, &mixer_snapshot)
+            let (follow_solo, alerts) = {
+                let mut engine = state.engine.write().await;
+                let mixer = state.mixer.read().await;
+                engine.process_block_into(&inputs, &mixer, &mut result);
+                let alerts = monitor.update(started.elapsed().as_secs_f64(), &result.meters, &mixer);
+                (mixer.connection.local_monitor_follow_solo, alerts)
             };
 
             // Retorno de áudio em tempo real para o navegador (`/ws/monitor`)
-            let solo_active = mixer_snapshot.any_solo_active();
+            let solo_active = result.meters.pfl_active;
             state.monitor_hub.publish(
                 sample_rate,
                 monitor_seq,
                 solo_active,
-                &result.master_l,
-                &result.master_r,
-                &result.cue_l,
-                &result.cue_r,
+                (&result.master_l, &result.master_r),
+                (&result.cue_l, &result.cue_r),
             );
             monitor_seq = monitor_seq.wrapping_add(1);
 
@@ -1685,7 +1733,7 @@ fn spawn_audio_loop(state: AppState, sample_rate: u32) {
                     let _ = tx.try_send(pcm);
                 }
 
-                let (mon_l, mon_r) = if !rt.virtual_output && mixer_snapshot.connection.local_monitor_follow_solo && solo_active {
+                let (mon_l, mon_r) = if !rt.virtual_output && follow_solo && solo_active {
                     (&result.cue_l, &result.cue_r)
                 } else {
                     (&result.master_l, &result.master_r)
@@ -1709,7 +1757,7 @@ fn spawn_audio_loop(state: AppState, sample_rate: u32) {
                 result.master_l.iter().zip(&result.master_r).flat_map(|(l, r)| [*l, *r]).collect()
             });
 
-            if let Some(alerts) = monitor.update(started.elapsed().as_secs_f64(), &result.meters, &mixer_snapshot) {
+            if let Some(alerts) = alerts {
                 if let Ok(mut slot) = state.alerts.lock() {
                     slot.clone_from(&alerts);
                 }
@@ -1723,9 +1771,7 @@ fn spawn_audio_loop(state: AppState, sample_rate: u32) {
                 if let Ok(mut slot) = state.last_meters.lock() {
                     *slot = Some(result.meters.clone());
                 }
-                if let Ok(json) = serde_json::to_string(&ServerEvent::Meters {
-                    frame: result.meters,
-                }) {
+                if let Ok(json) = serde_json::to_string(&ServerEvent::Meters { frame: result.meters.clone() }) {
                     let _ = state.tx.send(json);
                 }
             }

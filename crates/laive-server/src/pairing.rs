@@ -7,13 +7,13 @@
 //! conversa acaba com um PIN diferente em cada tela.
 
 use std::io::ErrorKind;
-use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use laive_core::model::BridgeContent;
+use laive_core::model::{BridgeContent, PairRequest};
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
 use ring::agreement::{agree_ephemeral, EphemeralPrivateKey, UnparsedPublicKey, X25519};
 use ring::digest::{Context, SHA256};
@@ -32,6 +32,8 @@ const SEARCH_FOR: Duration = Duration::from_secs(60);
 const REQUEST_TTL: Duration = Duration::from_secs(20);
 const RESEND_EVERY: Duration = Duration::from_secs(1);
 const TAG_LEN: usize = 16;
+// Inclui o pior caso de escape JSON para 128 caracteres de código e 48 bytes de nome.
+const MAX_DATAGRAM: usize = 1200;
 
 type Id = [u8; 8];
 type Public = [u8; 32];
@@ -56,6 +58,8 @@ struct Search {
 
 struct Incoming {
     id: Id,
+    request_id: uuid::Uuid,
+    receiver: Public,
     from: SocketAddr,
     name: String,
     at: Instant,
@@ -150,7 +154,13 @@ impl Pairing {
     }
 
     pub fn cancel(&self) {
-        lock(&self.state).search = None;
+        let mut state = lock(&self.state);
+        state.search = None;
+        state.granted = None;
+    }
+
+    pub fn reset(&self) {
+        *lock(&self.state) = State::default();
     }
 
     pub fn searching(&self) -> bool {
@@ -158,8 +168,15 @@ impl Pairing {
     }
 
     /// Fonte: quem está pedindo o código agora (nome, IP, PIN de conferência).
-    pub fn incoming(&self) -> Option<(String, IpAddr, String)> {
-        lock(&self.state).incoming.as_ref().map(|i| (i.name.clone(), i.from.ip(), i.pin.clone()))
+    pub fn incoming(&self) -> Option<PairRequest> {
+        let state = lock(&self.state);
+        let pending = state.incoming.as_ref().filter(|i| i.at.elapsed() < REQUEST_TTL)?;
+        Some(PairRequest {
+            request_id: pending.request_id.to_string(),
+            name: pending.name.clone(),
+            ip: pending.from.ip().to_string(),
+            pin: pending.pin.clone(),
+        })
     }
 
     /// Destino: PIN de conferência, assim que a fonte responde. Deve ser igual ao da tela da fonte.
@@ -167,13 +184,24 @@ impl Pairing {
         lock(&self.state).search.as_ref().and_then(|x| x.pin.clone())
     }
 
-    pub fn decline(&self) {
-        lock(&self.state).incoming = None;
+    fn take_request(&self, request_id: &str) -> Result<Incoming, String> {
+        let request_id = uuid::Uuid::parse_str(request_id).ok();
+        let mut state = lock(&self.state);
+        if state.incoming.as_ref().is_some_and(|pending| {
+            Some(pending.request_id) == request_id && pending.at.elapsed() < REQUEST_TTL
+        }) {
+            return Ok(state.incoming.take().expect("pedido validado sob o lock"));
+        }
+        Err("O pedido de pareamento mudou ou expirou. Confira o PIN novamente.".to_string())
+    }
+
+    pub fn decline(&self, request_id: &str) -> Result<(), String> {
+        self.take_request(request_id).map(drop)
     }
 
     /// Fonte: manda o código cifrado a quem pediu.
-    pub fn accept(&self, payload: &Payload) -> Result<(), String> {
-        let mut incoming = lock(&self.state).incoming.take().ok_or("Nenhum pedido de pareamento pendente.")?;
+    pub fn accept(&self, request_id: &str, payload: &Payload) -> Result<(), String> {
+        let mut incoming = self.take_request(request_id)?;
         let fail = || "Falha ao cifrar o pareamento.".to_string();
         let key = incoming.key.take().ok_or_else(fail)?;
         let mut nonce = [0u8; 12];
@@ -182,13 +210,25 @@ impl Pairing {
         key.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), Aad::from(incoming.id), &mut sealed)
             .map_err(|_| fail())?;
         let mut packet = [MAGIC.as_slice(), &[GRANT], &incoming.id, &nonce].concat();
+        if packet.len() + sealed.len() > MAX_DATAGRAM {
+            return Err("A resposta de pareamento ultrapassa o limite do protocolo.".to_string());
+        }
         packet.extend_from_slice(&sealed);
         self.sock.send_to(&packet, incoming.from).map_err(|e| format!("Não foi possível responder ao receptor: {e}"))?;
         Ok(())
     }
 
-    /// Destino: o código recebido, uma única vez.
-    pub fn take_granted(&self) -> Option<Payload> {
+    /// A concessão continua cancelável enquanto outra transição estiver em andamento.
+    pub async fn take_granted_for_operation<'a>(
+        &self,
+        operations: &'a tokio::sync::Mutex<()>,
+    ) -> Option<(tokio::sync::MutexGuard<'a, ()>, Payload)> {
+        lock(&self.state).granted.as_ref()?;
+        let operation = operations.lock().await;
+        self.take_granted().map(|payload| (operation, payload))
+    }
+
+    fn take_granted(&self) -> Option<Payload> {
         lock(&self.state).granted.take()
     }
 }
@@ -200,13 +240,16 @@ impl Drop for Pairing {
 }
 
 fn run(sock: &UdpSocket, state: &Mutex<State>, stop: &AtomicBool, targets: Option<Vec<SocketAddr>>, name: &str) {
-    let mut buf = [0u8; 512];
+    let mut buf = [0u8; MAX_DATAGRAM + 1];
     let mut next_request = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         loop {
             match sock.recv_from(&mut buf) {
                 Ok((n, from)) => handle(&buf[..n], from, state, sock),
                 Err(e) if matches!(e.kind(), ErrorKind::ConnectionReset | ErrorKind::ConnectionRefused) => {}
+                // No Windows, um datagrama truncado chega como WSAEMSGSIZE.
+                #[cfg(windows)]
+                Err(e) if e.raw_os_error() == Some(10040) => {}
                 Err(_) => break,
             }
         }
@@ -240,7 +283,7 @@ fn handle(data: &[u8], from: SocketAddr, state: &Mutex<State>, sock: &UdpSocket)
 }
 
 fn try_handle(data: &[u8], from: SocketAddr, state: &Mutex<State>, sock: &UdpSocket) -> Option<()> {
-    if data.len() < 13 || &data[..4] != MAGIC {
+    if !(13..=MAX_DATAGRAM).contains(&data.len()) || &data[..4] != MAGIC {
         return None;
     }
     let id: Id = data[5..13].try_into().ok()?;
@@ -254,7 +297,7 @@ fn try_handle(data: &[u8], from: SocketAddr, state: &Mutex<State>, sock: &UdpSoc
                 return None;
             }
             // Pedido repetido (o receptor insiste a cada segundo): mesma oferta, mesmo PIN.
-            if let Some(i) = s.incoming.as_mut().filter(|i| i.id == id) {
+            if let Some(i) = s.incoming.as_mut().filter(|i| i.id == id && i.from == from && i.receiver == receiver && i.at.elapsed() < REQUEST_TTL) {
                 i.at = Instant::now();
                 let _ = sock.send_to(&i.offer, from);
                 return Some(());
@@ -266,13 +309,13 @@ fn try_handle(data: &[u8], from: SocketAddr, state: &Mutex<State>, sock: &UdpSoc
             let _ = sock.send_to(&offer, from);
             let name: String = String::from_utf8_lossy(&data[45..]).trim().chars().filter(|c| !c.is_control()).take(NAME_MAX).collect();
             let name = if name.is_empty() { "Receptor".to_string() } else { name };
-            s.incoming = Some(Incoming { id, from, name, at: Instant::now(), pin, key: Some(key), offer });
+            s.incoming = Some(Incoming { id, request_id: uuid::Uuid::new_v4(), receiver, from, name, at: Instant::now(), pin, key: Some(key), offer });
         }
         // Destino: a fonte respondeu. Combina a chave e mostra o PIN para conferir.
         OFFER if data.len() >= 45 => {
             let source: Public = data[13..45].try_into().ok()?;
             let mut s = lock(state);
-            let search = s.search.as_mut().filter(|x| x.id == id && x.key.is_none())?;
+            let search = s.search.as_mut().filter(|x| x.id == id && x.key.is_none() && Instant::now() < x.until)?;
             let until = search.until;
             let receiver = search.public;
             let private = search.private.take()?;
@@ -288,7 +331,7 @@ fn try_handle(data: &[u8], from: SocketAddr, state: &Mutex<State>, sock: &UdpSoc
         GRANT if data.len() >= 25 + TAG_LEN => {
             let nonce: [u8; 12] = data[13..25].try_into().ok()?;
             let mut s = lock(state);
-            let search = s.search.as_mut().filter(|x| x.id == id)?;
+            let search = s.search.as_mut().filter(|x| x.id == id && Instant::now() < x.until)?;
             let until = search.until;
             let key = search.key.take()?;
             let mut sealed = data[25..].to_vec();
@@ -336,22 +379,93 @@ mod tests {
     }
 
     #[test]
+    fn answers_are_bound_to_the_displayed_request() {
+        let ((sa, aa), (sb, _), (sc, _)) = (sock(), sock(), sock());
+        let source = Pairing::start_on(sa, None, "Mesa".into()).unwrap();
+        let first = Pairing::start_on(sb, Some(vec![aa]), "OBS A".into()).unwrap();
+        let second = Pairing::start_on(sc, Some(vec![aa]), "OBS B".into()).unwrap();
+        first.search();
+        let displayed = wait_for("primeiro pedido", || source.incoming());
+        first.cancel();
+        second.search();
+        let current = wait_for("segundo pedido", || {
+            source.incoming().filter(|request| request.name == "OBS B")
+        });
+        wait_for("PIN do segundo pedido", || second.pin());
+
+        assert!(source.accept(&displayed.request_id, &payload()).is_err());
+        assert!(source.decline(&displayed.request_id).is_err());
+        assert_eq!(source.incoming(), Some(current.clone()));
+        source.accept(&current.request_id, &payload()).unwrap();
+        assert_eq!(wait_for("concessão correta", || second.take_granted()), payload());
+    }
+
+    #[test]
+    fn the_maximum_unicode_code_fits_in_a_grant() {
+        let ((sa, aa), (sb, _)) = (sock(), sock());
+        let source = Pairing::start_on(sa, None, "Mesa".into()).unwrap();
+        let receiver = Pairing::start_on(sb, Some(vec![aa]), "OBS".into()).unwrap();
+        receiver.search();
+        let request = wait_for("pedido", || source.incoming());
+        wait_for("PIN", || receiver.pin());
+        let grant = Payload { code: "🎧".repeat(128), ..payload() };
+        source.accept(&request.request_id, &grant).unwrap();
+        assert_eq!(wait_for("concessão", || receiver.take_granted()), grant);
+    }
+
+    #[tokio::test]
+    async fn reset_discards_a_grant_waiting_for_the_bridge_operation() {
+        let (socket, _) = sock();
+        let destination = Pairing::start_on(socket, Some(Vec::new()), "OBS".into()).unwrap();
+        lock(&destination.state).granted = Some(payload());
+        let operations = tokio::sync::Mutex::new(());
+        let active_operation = operations.lock().await;
+        let pending = destination.take_granted_for_operation(&operations);
+        tokio::pin!(pending);
+
+        // Faz a aplicação aguardar enquanto a transição manual detém o lock.
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("a concessão ultrapassou a transição manual"),
+            _ = std::future::ready(()) => {}
+        }
+        destination.reset();
+        drop(active_operation);
+        assert!(pending.await.is_none());
+    }
+
+    #[test]
+    fn cancelling_discards_a_pending_grant() {
+        let ((sa, aa), (sb, _)) = (sock(), sock());
+        let source = Pairing::start_on(sa, None, "Mesa".into()).unwrap();
+        let receiver = Pairing::start_on(sb, Some(vec![aa]), "OBS".into()).unwrap();
+        receiver.search();
+        wait_for("pedido", || source.incoming());
+        wait_for("PIN", || receiver.pin());
+        source.accept(&source.incoming().unwrap().request_id, &payload()).unwrap();
+        wait_for("concessão", || lock(&receiver.state).granted.as_ref().map(|_| ()));
+        receiver.cancel();
+        assert!(receiver.take_granted().is_none());
+    }
+
+    #[test]
     fn code_reaches_the_receiver_only_after_the_source_accepts_and_pins_match() {
         let ((sa, aa), (sb, _)) = (sock(), sock());
         let source = Pairing::start_on(sa, None, "Mesa".into()).unwrap();
         let receiver = Pairing::start_on(sb, Some(vec![aa]), "Mac do OBS".into()).unwrap();
 
         receiver.search();
-        let (name, ip, source_pin) = wait_for("pedido chegar", || source.incoming());
-        assert_eq!((name.as_str(), ip.is_loopback()), ("Mac do OBS", true));
+        let request = wait_for("pedido chegar", || source.incoming());
+        let source_pin = request.pin;
+        assert_eq!((request.name.as_str(), request.ip.as_str()), ("Mac do OBS", "127.0.0.1"));
         let receiver_pin = wait_for("oferta chegar", || receiver.pin());
         assert_eq!(receiver_pin, source_pin, "os dois lados mostram o mesmo PIN");
         assert_eq!(source_pin.len(), 4);
         thread::sleep(Duration::from_millis(1500));
-        assert_eq!(source.incoming().map(|i| i.2), Some(source_pin), "pedido repetido não troca o PIN");
+        assert_eq!(source.incoming().map(|i| i.pin), Some(source_pin), "pedido repetido não troca o PIN");
         assert!(receiver.take_granted().is_none(), "sem aceitar, nada é entregue");
 
-        source.accept(&payload()).unwrap();
+        source.accept(&request.request_id, &payload()).unwrap();
         assert_eq!(wait_for("código chegar", || receiver.take_granted()), payload());
         assert!(!receiver.searching());
         assert!(source.incoming().is_none());
@@ -362,11 +476,11 @@ mod tests {
         let ((sa, aa), (sb, _)) = (sock(), sock());
         let source = Pairing::start_on(sa, None, "Mesa".into()).unwrap();
         let receiver = Pairing::start_on(sb, Some(vec![aa]), "Intruso".into()).unwrap();
-        assert!(source.accept(&payload()).is_err());
+        assert!(source.accept("", &payload()).is_err());
         receiver.search();
-        wait_for("pedido chegar", || source.incoming());
-        source.decline();
-        assert!(source.accept(&payload()).is_err());
+        let request = wait_for("pedido chegar", || source.incoming());
+        source.decline(&request.request_id).unwrap();
+        assert!(source.accept(&request.request_id, &payload()).is_err());
         thread::sleep(Duration::from_millis(300));
         assert!(receiver.take_granted().is_none());
     }

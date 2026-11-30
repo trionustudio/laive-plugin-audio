@@ -177,9 +177,9 @@ Use quando a mesa fica longe do computador da live. O **Laive Bridge** envia o �
 
 1. Conecte as duas máquinas por **cabo Ethernet Gigabit**, na mesma rede.
 2. **Máquina junto da mesa (Fonte):** em *Conexão*, escolha o transporte **USB local** e, no painel do Bridge, selecione o perfil **Fonte (junto da mesa)**. Ela publica o Master na rede com um nome de stream.
-3. **Máquina da live (Destino):** instale o Laive, escolha o transporte **Laive Bridge** e o perfil **Destino (PC do OBS / vMix)**. Selecione o stream da Fonte na lista.
+3. **Máquina da live (Destino):** instale o Laive, escolha o perfil **Destino (PC do OBS / vMix)** e inicie o pareamento. Confira o PIN de quatro dígitos nas duas telas e aceite o pedido na Fonte. Para configurar manualmente, informe no Destino o código de rede da Fonte e selecione o stream.
 4. Configure o OBS ou o vMix no Destino, como na seção anterior.
-5. Libere as portas UDP `7321` e `7322` no firewall das duas máquinas. Veja [Portas e firewall](#portas-e-firewall).
+5. Libere UDP `7321` para áudio, `7322` para descoberta e `7323` para pareamento no firewall das duas máquinas. Veja [Portas e firewall](#portas-e-firewall).
 
 O painel do Bridge mostra o par conectado, a latência e as perdas de pacotes.
 
@@ -234,7 +234,8 @@ O guia completo, com exemplos, está em [Docs/05-workos-login.md](Docs/05-workos
 | Porta | Protocolo | Uso | Exposição |
 | --- | --- | --- | --- |
 | `7320` | TCP | Painel HTTP e WebSocket | Apenas loopback (`127.0.0.1`) |
-| `7321`, `7322` | UDP | Laive Bridge (áudio entre máquinas) | Libere só na rede e nas máquinas do Bridge |
+| `7321`, `7322` | UDP | Laive Bridge (áudio e descoberta) | Libere só na rede e nas máquinas do Bridge |
+| `7323` | UDP | Pareamento do Laive Bridge | Libere só na rede e nas máquinas que serão pareadas |
 | `10023` | UDP | OSC da Behringer X32 | Rede local da mesa |
 
 O instalador do Windows **não** cria regras amplas de firewall. Crie regras limitadas às portas e às redes que você usa.
@@ -263,7 +264,7 @@ Faça backup dessa pasta antes de reinstalar ou de trocar de computador.
 | Sem áudio no OBS ou vMix | Confirme que o Laive está aberto, que a entrada correta está selecionada em *Conexão* e que o medidor do Master mostra sinal. |
 | Estalos ou falhas no áudio | Aumente a latência do motor, use o plano de energia *Alto desempenho* e feche programas pesados. |
 | Sem áudio da X32 no macOS | Autorize o acesso ao microfone em *Ajustes do Sistema → Privacidade e Segurança → Microfone*. |
-| O Bridge não conecta | Confira o cabo Gigabit, o firewall (UDP `7321` e `7322`) e se as duas máquinas estão na mesma rede. |
+| O Bridge não conecta | Confira o cabo Gigabit, o firewall (UDP `7321` e `7322`, mais `7323` se usar pareamento) e se as duas máquinas estão na mesma rede. |
 | O macOS bloqueia o instalador | Use o botão direito → **Abrir** ou libere em *Privacidade e Segurança*. |
 | Co-piloto indisponível | Verifique se `ANTHROPIC_API_KEY` está definida no ambiente do processo e reinicie o Laive. |
 

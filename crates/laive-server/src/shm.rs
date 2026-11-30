@@ -10,7 +10,11 @@ pub const LAIVE_SHM_MAGIC: u32 = 0x4C41_5645; // "LAVE"
 pub const LAIVE_SHM_VERSION: u32 = 1;
 pub const LAIVE_RING_FRAMES: usize = 4096;
 pub const LAIVE_CHANNELS: usize = 2;
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
+const POSIX_SHM_NAME: &std::ffi::CStr = c"/laive_audio_pcm_v2";
+#[cfg(target_os = "macos")]
+const POSIX_READ_INDEX_NAME: &std::ffi::CStr = c"/laive_audio_read_v2";
+#[cfg(all(unix, not(target_os = "macos")))]
 const POSIX_SHM_NAME: &std::ffi::CStr = c"/laive_audio_v1";
 
 #[cfg(any(windows, unix))]
@@ -32,6 +36,10 @@ pub struct ShmAudioWriter {
     handle: windows_sys::Win32::Foundation::HANDLE,
     #[cfg(unix)]
     fd: libc::c_int,
+    #[cfg(target_os = "macos")]
+    read_index: *const AtomicU32,
+    #[cfg(target_os = "macos")]
+    next_feedback_probe: std::time::Instant,
     ptr: *mut LaiveSharedAudioRing,
 }
 
@@ -77,9 +85,16 @@ impl ShmAudioWriter {
     }
 
     /// O driver publica o índice de leitura a cada bloco consumido.
-    pub fn indices(&self) -> (u32, u32) {
+    pub fn indices(&mut self) -> (u32, u32) {
+        #[cfg(target_os = "macos")]
+        self.refresh_read_index();
+
         let ring = unsafe { &*self.ptr };
-        (ring.write_index.load(Ordering::Acquire), ring.read_index.load(Ordering::Acquire))
+        #[cfg(target_os = "macos")]
+        let read = unsafe { self.read_index.as_ref() }.map_or(0, |index| index.load(Ordering::Acquire));
+        #[cfg(not(target_os = "macos"))]
+        let read = ring.read_index.load(Ordering::Acquire);
+        (ring.write_index.load(Ordering::Acquire), read)
     }
 }
 
@@ -140,9 +155,9 @@ impl ShmAudioWriter {
         }
 
         let size = std::mem::size_of::<LaiveSharedAudioRing>();
-        // O HAL do macOS pode rodar sob outra conta. Conserva as permissões
-        // anteriores, sujeitas à umask, até homologar o acesso do plug-in.
-        let mode = if cfg!(target_os = "macos") { 0o666 } else { 0o600 };
+        // No Darwin, shm_open usa o modo fornecido. Só o motor pode escrever PCM;
+        // o HAL, em outra conta, mapeia este segmento em modo de leitura.
+        let mode = if cfg!(target_os = "macos") { 0o644 } else { 0o600 };
         unsafe {
             let name = POSIX_SHM_NAME.as_ptr();
             let mut fd = libc::shm_open(name, libc::O_CREAT | libc::O_EXCL | libc::O_RDWR, mode);
@@ -169,7 +184,9 @@ impl ShmAudioWriter {
                 return cleanup();
             }
             let metadata = metadata.assume_init();
-            if metadata.st_uid != libc::geteuid() {
+            if metadata.st_uid != libc::geteuid()
+                || (cfg!(target_os = "macos") && (metadata.st_mode & 0o777) != mode as libc::mode_t)
+            {
                 return cleanup();
             }
             // Darwin permite dimensionar um objeto POSIX uma única vez.
@@ -187,11 +204,72 @@ impl ShmAudioWriter {
             if view == libc::MAP_FAILED {
                 return cleanup();
             }
-            let writer = Self { fd, ptr: view.cast() };
+            let writer = Self {
+                fd,
+                #[cfg(target_os = "macos")]
+                read_index: std::ptr::null(),
+                #[cfg(target_os = "macos")]
+                next_feedback_probe: std::time::Instant::now(),
+                ptr: view.cast(),
+            };
             writer.initialize_ring();
             Some(writer)
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+impl ShmAudioWriter {
+    fn refresh_read_index(&mut self) {
+        use std::time::{Duration, Instant};
+
+        let now = Instant::now();
+        if !self.read_index.is_null() || now < self.next_feedback_probe {
+            return;
+        }
+        self.next_feedback_probe = now + Duration::from_secs(1);
+        unsafe {
+            let fd = libc::shm_open(POSIX_READ_INDEX_NAME.as_ptr(), libc::O_RDONLY, 0);
+            if fd < 0 {
+                return;
+            }
+            let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
+            if libc::fstat(fd, metadata.as_mut_ptr()) == 0 {
+                let metadata = metadata.assume_init();
+                let bytes = std::mem::size_of::<AtomicU32>();
+                if metadata.st_size == bytes as libc::off_t
+                    && metadata.st_mode & 0o777 == 0o644
+                    && is_coreaudio_owner(metadata.st_uid)
+                {
+                    let view = libc::mmap(std::ptr::null_mut(), bytes, libc::PROT_READ, libc::MAP_SHARED, fd, 0);
+                    if view != libc::MAP_FAILED {
+                        self.read_index = view.cast();
+                    }
+                }
+            }
+            libc::close(fd);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn is_coreaudio_owner(uid: libc::uid_t) -> bool {
+    use std::sync::OnceLock;
+
+    static COREAUDIO_UID: OnceLock<Option<libc::uid_t>> = OnceLock::new();
+    uid == 0 || Some(uid) == *COREAUDIO_UID.get_or_init(|| {
+        let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut result = std::ptr::null_mut();
+        let mut buffer = [0; 4096];
+        let status = unsafe {
+            libc::getpwnam_r(c"_coreaudiod".as_ptr(), entry.as_mut_ptr(), buffer.as_mut_ptr(), buffer.len(), &mut result)
+        };
+        if status == 0 && !result.is_null() {
+            Some(unsafe { entry.assume_init() }.pw_uid)
+        } else {
+            None
+        }
+    })
 }
 
 #[cfg(unix)]
@@ -200,6 +278,10 @@ impl Drop for ShmAudioWriter {
         unsafe {
             (*self.ptr).magic.store(0, Ordering::Release);
             libc::shm_unlink(POSIX_SHM_NAME.as_ptr());
+            #[cfg(target_os = "macos")]
+            if !self.read_index.is_null() {
+                libc::munmap(self.read_index.cast_mut().cast(), std::mem::size_of::<AtomicU32>());
+            }
             libc::munmap(self.ptr.cast(), std::mem::size_of::<LaiveSharedAudioRing>());
             libc::close(self.fd);
         }
@@ -216,7 +298,7 @@ impl ShmAudioWriter {
     }
     pub fn push_stereo(&mut self, _left: &[f32], _right: &[f32]) {}
     pub fn push_interleaved(&mut self, _pcm: &[f32]) {}
-    pub fn indices(&self) -> (u32, u32) {
+    pub fn indices(&mut self) -> (u32, u32) {
         (0, 0)
     }
 }

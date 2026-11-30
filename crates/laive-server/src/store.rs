@@ -241,6 +241,10 @@ pub fn apply_user_data(m: &mut MixerState) {
         Some(data) => (Some(data.layout), Some(data.scene_store)),
         None => (read_json("layout.json"), read_json("scenes.json")),
     };
+    apply_layout_and_scenes(m, layout, scenes);
+}
+
+fn apply_layout_and_scenes(m: &mut MixerState, layout: Option<Layout>, scenes: Option<SceneStore>) {
     if let Some(layout) = layout {
         m.banks = layout.banks;
         for l in layout.channels {
@@ -266,9 +270,14 @@ pub fn apply_user_data(m: &mut MixerState) {
 fn restore_active_scene(m: &mut MixerState) {
     let active = m.scenes.iter()
         .find(|scene| scene.id == m.active_scene_id)
-        .and_then(|scene| Some((scene.snapshot.clone()?, scene.scope.clone())));
-    if let Some((snapshot, scope)) = active {
-        m.apply_snapshot(&snapshot, &scope);
+        .cloned();
+    if let Some(scene) = active {
+        m.automation = scene.automation.clone();
+        if let Some(snapshot) = &scene.snapshot {
+            m.apply_snapshot(snapshot, &scene.scope);
+        } else {
+            m.apply_legacy_scene(&scene);
+        }
     }
     m.scene_dirty = m.compute_scene_dirty();
 }
@@ -385,6 +394,24 @@ mod tests {
             VersionedChatHistory::default().replace(too_many, None),
             Err(ChatHistoryError::Limit)
         ), "acima do limite não grava");
+    }
+
+    #[test]
+    fn restores_distinct_legacy_scenes() {
+        let mut saved = MixerState::default_church_setup().scenes;
+        for (index, (fader, mute)) in [(-12.0, true), (-3.0, false)].into_iter().enumerate() {
+            saved[index].channel_faders_db = vec![fader];
+            saved[index].channel_mutes = vec![mute];
+        }
+        let json = serde_json::to_vec(&SceneStore { active_scene_id: saved[0].id.clone(), scenes: saved }).unwrap();
+        let mut mixer = MixerState::default_church_setup();
+        apply_layout_and_scenes(&mut mixer, None, Some(serde_json::from_slice(&json).unwrap()));
+        assert_eq!((mixer.channels[0].fader_db, mixer.channels[0].mute), (-12.0, true));
+
+        let other = mixer.scenes[1].clone();
+        assert!(other.snapshot.is_none());
+        mixer.apply_legacy_scene(&other);
+        assert_eq!((mixer.channels[0].fader_db, mixer.channels[0].mute), (-3.0, false));
     }
 
     #[test]

@@ -3,7 +3,7 @@
  *
  * Expõe um dispositivo de entrada estéreo nativo ("Laive Audio", 48 kHz, Float32)
  * para OBS Studio, Wirecast, Logic e outras DAWs do macOS, lendo o ring buffer
- * POSIX `/laive_audio_v1` escrito pelo `laive-server`.
+ * POSIX `/laive_audio_pcm_v2` escrito pelo `laive-server`.
  *
  * Compilar no macOS: ./build-macos.sh
  * Instalar no macOS: sudo ./install-macos.sh
@@ -58,7 +58,8 @@ static pthread_mutex_t gShmMutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t gShmThread;
 static _Atomic bool gShmThreadRunning = false;
 static _Atomic bool gShmNeedsRefresh = true;
-static LaiveSharedAudioRing *gShmRing = NULL;
+static const LaiveSharedAudioRing *gShmRing = NULL;
+static uint32_t *gSharedReadIndex = NULL;
 static uint32_t gLocalReadIndex = 0;
 static bool gRingPrimed = false;
 static UInt64 gCachedCycle = 0;
@@ -69,7 +70,7 @@ static Float32 gCachedInput[LAIVE_RING_FRAMES * LAIVE_CHANNELS];
 // durante I/O; o callback de áudio usa trylock e nunca aguarda a thread auxiliar.
 static void LaiveShm_CloseLocked(void) {
     if (gShmRing != NULL) {
-        munmap(gShmRing, sizeof(LaiveSharedAudioRing));
+        munmap((void *)gShmRing, sizeof(LaiveSharedAudioRing));
         gShmRing = NULL;
     }
     gRingPrimed = false;
@@ -83,6 +84,29 @@ static bool LaiveShm_Compatible(const LaiveSharedAudioRing *ring) {
         && __atomic_load_n(&ring->channels, __ATOMIC_RELAXED) == LAIVE_CHANNELS;
 }
 
+// O HAL possui o segmento de feedback e mantém seu nome entre reinícios do daemon.
+static void LaiveShm_OpenFeedbackLocked(void) {
+    if (gSharedReadIndex != NULL) {
+        return;
+    }
+    int fd = shm_open(LAIVE_SHM_POSIX_READ_INDEX_NAME, O_RDWR | O_CREAT, 0644);
+    if (fd < 0) {
+        return;
+    }
+    struct stat metadata;
+    size_t bytes = sizeof(*gSharedReadIndex);
+    bool valid = fstat(fd, &metadata) == 0 && metadata.st_uid == geteuid()
+        && (metadata.st_mode & 0777) == 0644;
+    if (valid && (metadata.st_size == (off_t)bytes ||
+                  (metadata.st_size == 0 && ftruncate(fd, (off_t)bytes) == 0))) {
+        void *view = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (view != MAP_FAILED) {
+            gSharedReadIndex = view;
+        }
+    }
+    close(fd);
+}
+
 static void LaiveShm_RefreshLocked(void) {
     if (gShmRing != NULL) {
         if (LaiveShm_Compatible(gShmRing)) {
@@ -90,16 +114,17 @@ static void LaiveShm_RefreshLocked(void) {
         }
         LaiveShm_CloseLocked();
     }
-    int fd = shm_open(LAIVE_SHM_POSIX_NAME, O_RDWR, 0);
+    int fd = shm_open(LAIVE_SHM_POSIX_NAME, O_RDONLY, 0);
     if (fd < 0) {
         return;
     }
     struct stat metadata;
-    if (fstat(fd, &metadata) != 0 || metadata.st_size < (off_t)sizeof(LaiveSharedAudioRing)) {
+    if (fstat(fd, &metadata) != 0 || metadata.st_size < (off_t)sizeof(LaiveSharedAudioRing)
+        || (metadata.st_mode & 0777) != 0644) {
         close(fd);
         return;
     }
-    LaiveSharedAudioRing *ring = mmap(NULL, sizeof(*ring), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    LaiveSharedAudioRing *ring = mmap(NULL, sizeof(*ring), PROT_READ, MAP_SHARED, fd, 0);
     close(fd);
     if (ring == MAP_FAILED) {
         return;
@@ -116,10 +141,13 @@ static void *LaiveShm_RefreshThread(void *unused) {
     (void)unused;
     const struct timespec retry = { .tv_sec = 0, .tv_nsec = 100000000L };
     while (atomic_load(&gShmThreadRunning)) {
-        if (atomic_load(&gShmNeedsRefresh)) {
+        if (atomic_load(&gShmNeedsRefresh) || gSharedReadIndex == NULL) {
             pthread_mutex_lock(&gShmMutex);
-            LaiveShm_RefreshLocked();
-            atomic_store(&gShmNeedsRefresh, gShmRing == NULL);
+            LaiveShm_OpenFeedbackLocked();
+            if (atomic_load(&gShmNeedsRefresh)) {
+                LaiveShm_RefreshLocked();
+                atomic_store(&gShmNeedsRefresh, gShmRing == NULL);
+            }
             pthread_mutex_unlock(&gShmMutex);
         }
         nanosleep(&retry, NULL);
@@ -134,11 +162,15 @@ static void LaiveShm_Stop(void) {
     }
     pthread_mutex_lock(&gShmMutex);
     LaiveShm_CloseLocked();
+    if (gSharedReadIndex != NULL) {
+        munmap(gSharedReadIndex, sizeof(*gSharedReadIndex));
+        gSharedReadIndex = NULL;
+    }
     pthread_mutex_unlock(&gShmMutex);
 }
 
 static bool LaiveShm_FillLocked(Float32 *out, UInt32 frameCount) {
-    LaiveSharedAudioRing *ring = gShmRing;
+    const LaiveSharedAudioRing *ring = gShmRing;
     if (ring == NULL || !LaiveShm_Compatible(ring)) {
         atomic_store(&gShmNeedsRefresh, true);
         gRingPrimed = false;
@@ -177,7 +209,9 @@ static bool LaiveShm_FillLocked(Float32 *out, UInt32 frameCount) {
         }
         gLocalReadIndex++;
     }
-    __atomic_store_n(&ring->read_index, gLocalReadIndex, __ATOMIC_RELEASE);
+    if (gSharedReadIndex != NULL) {
+        __atomic_store_n(gSharedReadIndex, gLocalReadIndex, __ATOMIC_RELEASE);
+    }
     return true;
 }
 

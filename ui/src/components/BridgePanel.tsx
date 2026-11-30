@@ -110,6 +110,8 @@ export function BridgePanel({ status, onCommand }: Props) {
       stream_name: streamName.trim(),
     });
 
+  const pairRequest = s.pair_request;
+
   return (
     <>
       <div className="field">
@@ -153,18 +155,18 @@ export function BridgePanel({ status, onCommand }: Props) {
         </>
       )}
 
-      {s.role === 'source' && s.pair_request && (
+      {s.role === 'source' && pairRequest && (
         <div className="field" role="alert">
           <strong>
-            “{s.pair_request.name}” ({s.pair_request.ip}) quer receber o áudio. Aceitar este receptor?
+            “{pairRequest.name}” ({pairRequest.ip}) quer receber o áudio. Aceitar este receptor?
           </strong>
-          <span className="mono" style={{ fontSize: '1.8rem', letterSpacing: '0.25em' }}>{s.pair_request.pin}</span>
+          <span className="mono" style={{ fontSize: '1.8rem', letterSpacing: '0.25em' }}>{pairRequest.pin}</span>
           <span className="micro">Aceite só se o receptor mostrar exatamente este número.</span>
           <div className="row">
-            <button type="button" className="btn btn-accent" onClick={() => onCommand({ type: 'pair_answer', accept: true })}>
+            <button type="button" className="btn btn-accent" onClick={() => onCommand({ type: 'pair_answer', request_id: pairRequest.request_id, accept: true })}>
               Aceitar
             </button>
-            <button type="button" className="btn" onClick={() => onCommand({ type: 'pair_answer', accept: false })}>
+            <button type="button" className="btn" onClick={() => onCommand({ type: 'pair_answer', request_id: pairRequest.request_id, accept: false })}>
               Recusar
             </button>
           </div>

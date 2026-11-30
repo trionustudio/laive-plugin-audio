@@ -8,7 +8,8 @@
 #define LAIVE_RING_FRAMES 4096u
 #define LAIVE_CHANNELS 2u
 #define LAIVE_SAMPLE_RATE 48000u
-#define LAIVE_SHM_POSIX_NAME "/laive_audio_v1"
+#define LAIVE_SHM_POSIX_NAME "/laive_audio_pcm_v2"
+#define LAIVE_SHM_POSIX_READ_INDEX_NAME "/laive_audio_read_v2"
 
 /*
  * Contrato de memória compartilhada (Lock-Free Ring Buffer) entre o motor Rust (laive-server)
@@ -16,7 +17,8 @@
  * - macOS: CoreAudio AudioServerPlugIn (HAL) -> POSIX shm_open(LAIVE_SHM_POSIX_NAME)
  * - Windows: ASIO COM DLL (LaiveAudioASIO)   -> Local\LaiveAudioShmV1
  *
- * O consumidor (driver) DEVE publicar `read_index` depois de cada bloco lido e, se o escritor der a
+ * No macOS, o anel é somente leitura para o HAL, que publica o índice num segmento separado.
+ * O consumidor (driver) deve publicar o índice depois de cada bloco lido e, se o escritor der a
  * volta no anel (write_index - posição própria + bloco > LAIVE_RING_FRAMES), pular para uma posição
  * segura. O Laive Bridge usa o `read_index` para casar o ritmo de escrita com o relógio do driver.
  */

@@ -89,6 +89,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bridge_recording_contains_only_master_samples() {
+        use laive_core::model::BridgeContent;
+
+        let dir = std::env::temp_dir().join(format!("laive-wav-bridge-test-{}", uuid::Uuid::new_v4()));
+        let recording = Recording::start_in(&dir).unwrap();
+        let path = recording.path();
+        let recorder = Arc::new(Mutex::new(Some(recording)));
+        let hub = crate::web_monitor::WebMonitorHub::new();
+        let cue = crate::bridge_audio_tap(hub.clone(), recorder.clone(), BridgeContent::Cue);
+        let master = crate::bridge_audio_tap(hub, recorder.clone(), BridgeContent::Master);
+
+        cue(&[1.0, -1.0]);
+        master(&[0.5, -0.5]);
+        recorder.lock().unwrap().take().unwrap().finish().unwrap();
+
+        let mut wav = hound::WavReader::open(&path).unwrap();
+        let samples = wav.samples::<i16>().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(samples, [16_383, -16_383]);
+        drop(wav);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn finalizes_distinct_stereo_wavs_at_the_engine_rate() {
         let dir = std::env::temp_dir().join(format!("laive-wav-test-{}", uuid::Uuid::new_v4()));
         let first = Recording::start_in(&dir).unwrap();

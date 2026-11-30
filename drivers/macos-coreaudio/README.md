@@ -4,7 +4,9 @@ Este diretório armazena o driver virtual nativo para **macOS** (`LaiveAudio.dri
 
 ## Como funciona
 - Implementa a interface `AudioServerPlugInDriverInterface` do CoreAudio (sem necessidade de kext / extensão de kernel).
-- Lê os blocos PCM estéreo (48 kHz, `float32`) do *Lock-Free Ring Buffer* definido em `../shared/laive_shm.h` via POSIX Shared Memory (`/laive_audio_v1`).
+- Lê os blocos PCM estéreo (48 kHz, `float32`) do *Lock-Free Ring Buffer* definido em `../shared/laive_shm.h` via POSIX Shared Memory (`/laive_audio_pcm_v2`).
+- O motor possui o segmento de PCM (`0644`) e o HAL o mapeia somente para leitura. O HAL possui o segmento separado `/laive_audio_read_v2` (`0644`), onde publica a posição de leitura para o motor acompanhar o relógio do driver.
+- Em atualizações, instale o motor e o HAL do mesmo pacote para usar o novo protocolo de memória compartilhada.
 - Instalado em `/Library/Audio/Plug-Ins/HAL/LaiveAudio.driver`.
 
 ## Compilação e Instalação no Mac

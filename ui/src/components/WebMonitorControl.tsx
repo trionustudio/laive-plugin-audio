@@ -11,7 +11,7 @@ const MODES: { value: WebMonitorMode; label: string }[] = [
 ];
 
 export function WebMonitorControl({ monitor }: Props) {
-  const { active, mode, volume, playingCue, bufferMs, error, toggle, setMode, setVolume } = monitor;
+  const { active, mode, volume, playingCue, unavailable, bufferMs, error, toggle, setMode, setVolume } = monitor;
 
   return (
     <div className="web-mon" role="group" aria-label="Retorno de áudio no fone (navegador)">
@@ -24,7 +24,7 @@ export function WebMonitorControl({ monitor }: Props) {
       >
         <span aria-hidden="true">🎧</span>
         <span>{active ? (playingCue ? 'SOLO' : 'Fone') : 'Fone'}</span>
-        {active && bufferMs > 0 && <span className="mono micro web-mon-ms">{bufferMs}ms</span>}
+        {active && !unavailable && bufferMs > 0 && <span className="mono micro web-mon-ms">{bufferMs}ms</span>}
       </button>
 
       {active && (
@@ -41,6 +41,7 @@ export function WebMonitorControl({ monitor }: Props) {
               </button>
             ))}
           </div>
+          {unavailable && <span className="micro" role="status">Fonte de áudio indisponível</span>}
           <input
             type="range"
             className="range web-mon-vol"

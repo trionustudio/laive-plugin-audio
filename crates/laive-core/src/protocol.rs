@@ -208,6 +208,7 @@ pub enum ClientCommand {
     },
     /// Fonte: aceita ou recusa o receptor que pediu pareamento.
     PairAnswer {
+        request_id: String,
         accept: bool,
     },
     /// Bloco do motor: `true` = 5 ms (baixa latência, mais CPU), `false` = 20 ms.

@@ -4,6 +4,7 @@ export type WebMonitorMode = 'auto' | 'master' | 'cue';
 
 const FLAG_SOLO_ACTIVE = 0x01;
 const FLAG_IS_CUE = 0x02;
+const FLAG_UNAVAILABLE = 0x04;
 const HEADER_BYTES = 8;
 
 interface Options {
@@ -16,6 +17,7 @@ export interface WebMonitorState {
   volume: number;
   soloActive: boolean;
   playingCue: boolean;
+  unavailable: boolean;
   bufferMs: number;
   error: string | null;
   toggle: () => void;
@@ -34,6 +36,7 @@ export function useWebMonitor({ getToken }: Options): WebMonitorState {
   const [volume, setVolumeState] = useState(0.85);
   const [soloActive, setSoloActive] = useState(false);
   const [playingCue, setPlayingCue] = useState(false);
+  const [unavailable, setUnavailable] = useState(false);
   const [bufferMs, setBufferMs] = useState(0);
   const [error, setError] = useState<string | null>(null);
 
@@ -62,6 +65,7 @@ export function useWebMonitor({ getToken }: Options): WebMonitorState {
     setBufferMs(0);
     setSoloActive(false);
     setPlayingCue(false);
+    setUnavailable(false);
   }, []);
 
   const start = useCallback(async () => {
@@ -155,6 +159,7 @@ export function useWebMonitor({ getToken }: Options): WebMonitorState {
 
         setSoloActive((flags & FLAG_SOLO_ACTIVE) !== 0);
         setPlayingCue((flags & FLAG_IS_CUE) !== 0);
+        setUnavailable((flags & FLAG_UNAVAILABLE) !== 0);
 
         const left = new Float32Array(frames);
         const right = new Float32Array(frames);
@@ -232,5 +237,5 @@ export function useWebMonitor({ getToken }: Options): WebMonitorState {
 
   useEffect(() => stop, [stop]);
 
-  return { active, mode, volume, soloActive, playingCue, bufferMs, error, toggle, setMode, setVolume };
+  return { active, mode, volume, soloActive, playingCue, unavailable, bufferMs, error, toggle, setMode, setVolume };
 }
