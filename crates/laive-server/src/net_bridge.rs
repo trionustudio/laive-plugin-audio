@@ -966,35 +966,60 @@ mod tests {
         assert!(dest.out.lock().unwrap().iter().any(|&sample| sample.abs() > 0.1));
     }
 
+    // O transporte usa sockets UDP reais. Os prazos e a cadência do consumidor
+    // vêm do relógio do teste, como entrada para o mesmo Pacer e DestinationEngine do Bridge.
+    struct TimedLoopback {
+        receiver: UdpSocket,
+        sender: UdpSocket,
+        key: BridgeKey,
+        pacer: Pacer,
+        epoch: Instant,
+    }
+
+    impl TimedLoopback {
+        fn new(channels: usize, format: SampleFormat) -> Self {
+            let receiver = udp_socket("127.0.0.1:0".parse().unwrap()).unwrap();
+            receiver.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let sender = udp_socket("127.0.0.1:0".parse().unwrap()).unwrap();
+            sender.connect(receiver.local_addr().unwrap()).unwrap();
+            let key = BridgeKey::from_code("culto-2024");
+            let pacer = Pacer::new(key.clone(), 48_000, 1, channels, format);
+            Self { receiver, sender, key, pacer, epoch: Instant::now() }
+        }
+
+        fn push_block(&mut self, now_us: u64, pcm: &[f32]) {
+            self.pacer.push_block(pcm, self.epoch + Duration::from_micros(now_us));
+        }
+
+        fn deliver<S: AudioSink>(&mut self, now_us: u64, engine: &mut DestinationEngine<S>) {
+            let now = self.epoch + Duration::from_micros(now_us);
+            let mut datagram = [0; 2048];
+            while let Some(packet) = self.pacer.pop_due(now) {
+                self.sender.send(&packet).unwrap();
+                let size = self.receiver.recv(&mut datagram).unwrap();
+                let packet = BridgePacket::decode(&datagram[..size], &self.key).unwrap();
+                assert!(engine.on_packet(packet, now_us));
+            }
+            engine.step(now_us);
+        }
+    }
+
     #[test]
     fn udp_pcm_preserves_frequency_level_and_continuity() {
-        let receiver = udp_socket("127.0.0.1:0".parse().unwrap()).unwrap();
-        receiver.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let sender = udp_socket("127.0.0.1:0".parse().unwrap()).unwrap();
-        let to = receiver.local_addr().unwrap();
-        let key = BridgeKey::from_code("culto-2024");
-        let mut pacer = Pacer::new(key.clone(), 48_000, 1, 2, SampleFormat::F32);
+        let mut transport = TimedLoopback::new(2, SampleFormat::F32);
         let out = Arc::new(Mutex::new(Vec::new()));
         let mut engine = DestinationEngine::new(CollectSink(out.clone()));
-        let clock = Instant::now();
-        let mut datagram = [0; 2048];
 
-        // Os datagramas passam pelo socket real. O relógio virtual preserva a cadência
-        // mesmo quando a thread do teste fica fora da CPU por vários milissegundos.
         for packet in 0..1200u64 {
             let now_us = packet * 2500;
-            let now = clock + Duration::from_micros(now_us);
             let pcm = (packet * 120..(packet + 1) * 120)
                 .flat_map(|frame| {
                     let sample = (2.0 * std::f64::consts::PI * 440.0 * frame as f64 / 48_000.0).sin() as f32 * 0.5;
                     [sample, sample]
                 })
                 .collect::<Vec<_>>();
-            pacer.push_block(&pcm, now);
-            sender.send_to(&pacer.pop_due(now).unwrap(), to).unwrap();
-            let size = receiver.recv(&mut datagram).unwrap();
-            assert!(engine.on_packet(BridgePacket::decode(&datagram[..size], &key).unwrap(), now_us));
-            engine.step(now_us);
+            transport.push_block(now_us, &pcm);
+            transport.deliver(now_us, &mut engine);
         }
         let stats = engine.stats(3_000_000).jitter;
         assert_eq!((stats.received, stats.lost, stats.underruns), (1200, 0, 0));
@@ -1009,6 +1034,45 @@ mod tests {
         assert!(max_step < 0.06, "clique no áudio recebido: {max_step}");
         let rms = (tail.iter().map(|v| v * v).sum::<f32>() / tail.len() as f32).sqrt();
         assert!((0.25..=0.37).contains(&rms), "nível do sinal: {rms}");
+    }
+
+    #[test]
+    fn udp_stream_silences_and_recovers_after_a_link_interruption() {
+        let mut transport = TimedLoopback::new(2, SampleFormat::F32);
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let mut engine = DestinationEngine::new(CollectSink(out.clone()));
+        let pcm = [0.25; 240];
+        let mut peaks = [0.0f32; 3];
+
+        for now_us in (0..2_500_000u64).step_by(2_500) {
+            transport.push_block(now_us, &pcm);
+            if (500_000..1_800_000).contains(&now_us) {
+                // A fonte continua no mesmo relógio e sequência, mas o pacote não chega.
+                let due = transport.epoch + Duration::from_micros(now_us);
+                assert!(transport.pacer.pop_due(due).is_some());
+                engine.step(now_us);
+            } else {
+                transport.deliver(now_us, &mut engine);
+            }
+
+            if let Some(window) = match now_us {
+                200_000..=400_000 => Some(0),
+                800_000..=1_600_000 => Some(1),
+                2_100_000..=2_400_000 => Some(2),
+                _ => None,
+            } {
+                let mut samples = out.lock().unwrap();
+                peaks[window] = samples.drain(..).fold(peaks[window], |p, v| p.max(v.abs()));
+            } else {
+                out.lock().unwrap().clear();
+            }
+            if now_us == 1_600_000 {
+                assert!(!engine.stats(now_us).streaming);
+            }
+        }
+
+        assert!(engine.stats(2_500_000).streaming);
+        assert!(peaks[0] > 0.24 && peaks[1] == 0.0 && peaks[2] > 0.24, "{peaks:?}");
     }
 
     #[test]
@@ -1094,78 +1158,47 @@ mod tests {
         assert!(first.iter().all(|p| p.seq == 0 && p.channels == 8 && p.format == SampleFormat::I24));
     }
 
-    /// Motor remoto de ponta a ponta: 32 canais pela rede, cada um com seu valor, sem misturar.
     #[test]
     fn thirty_two_input_channels_cross_the_network_intact() {
-        let _realtime = REALTIME_TEST.lock().unwrap_or_else(|error| error.into_inner());
-        struct Sink32(Arc<Mutex<Vec<f32>>>);
-        impl AudioSink for Sink32 {
-            fn channels(&self) -> usize {
-                32
+        let queue: Arc<Mutex<VecDeque<f32>>> = Arc::default();
+        let mut engine = DestinationEngine::new(QueueSink { queue: queue.clone() });
+        let mut transport = TimedLoopback::new(MAX_CHANNELS, SampleFormat::I24);
+        let levels = std::array::from_fn::<_, MAX_CHANNELS, _>(|ch| (ch + 1) as f32 / 80.0);
+        let mut sums = [0.0f64; MAX_CHANNELS];
+        let mut measured = 0;
+        let mut capture = Vec::new();
+
+        for now_us in (0..2_000_000u64).step_by(500) {
+            if now_us.is_multiple_of(20_000) {
+                let first_frame = now_us * 48 / 1000;
+                capture.clear();
+                for frame in first_frame..first_frame + 960 {
+                    let wave = (std::f64::consts::TAU * 300.0 * frame as f64 / 48_000.0).sin() as f32 * 0.04;
+                    capture.extend(levels.iter().map(|level| level + wave));
+                }
+                transport.push_block(now_us, &capture);
             }
-            fn write(&mut self, interleaved: &[f32]) {
-                self.0.lock().unwrap().extend_from_slice(interleaved);
-            }
-            fn consumer(&mut self, _now_us: u64) -> Option<ConsumerState> {
-                None
+            transport.deliver(now_us, &mut engine);
+
+            let mut pending = queue.lock().unwrap();
+            while pending.len() >= MAX_CHANNELS {
+                for sum in &mut sums {
+                    let value = pending.pop_front().unwrap();
+                    if now_us >= 500_000 {
+                        *sum += f64::from(value);
+                    }
+                }
+                measured += usize::from(now_us >= 500_000);
             }
         }
 
-        let key = BridgeKey::from_code("culto-2024");
-        let audio = udp_socket("127.0.0.1:0".parse().unwrap()).unwrap();
-        audio.set_nonblocking(true).unwrap();
-        let audio_port = audio.local_addr().unwrap().port();
-        let disc_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let disc_addr = disc_sock.local_addr().unwrap();
-        let discovery = Arc::new(Discovery::start(disc_sock, key.clone(), vec![], None, audio_port, vec![]).unwrap());
-        discovery.set_wanted(Some("Teste".into()));
-        let (stop, status, out) = (Arc::new(AtomicBool::new(false)), SharedStatus::default(), Arc::new(Mutex::new(Vec::new())));
-        let (sp, st, o, d) = (stop.clone(), status.clone(), out.clone(), discovery.clone());
-        let join = thread::spawn(move || {
-            let peaks: [AtomicU32; 2] = Default::default();
-            run_destination(&audio, &key, Sink32(o), &sp, &st, &peaks, Some(&d));
-        });
-
-        let mut c = cfg(BridgeRole::Source, 7321, "culto-2024");
-        c.content = BridgeContent::Inputs;
-        c.peer_ip.clear();
-        c.discovery_targets = Some(vec![disc_addr]);
-        let (source, tx) = start_source(&c, 48_000).unwrap();
-        let start = Instant::now();
-        let mut n = 0u64;
-        for block in 0..6 * 50u32 {
-            let samples: Vec<f32> = (0..960)
-                .flat_map(|_| {
-                    let w = (2.0 * std::f64::consts::PI * 300.0 * n as f64 / 48_000.0).sin() as f32 * 0.04;
-                    n += 1;
-                    (0..32).map(move |ch| (ch + 1) as f32 / 80.0 + w)
-                })
-                .collect();
-            tx.send(samples).unwrap();
-            thread::sleep((start + Duration::from_millis(u64::from(block + 1) * 20)).saturating_duration_since(Instant::now()));
-        }
-        thread::sleep(Duration::from_millis(600));
-        let (src, dst) = (source.snapshot(), status.lock().unwrap().clone());
-        source.stop();
-        stop.store(true, Ordering::Relaxed);
-        join.join().unwrap();
-        discovery.stop();
-
-        assert_eq!((src.content, src.subscribers), (BridgeContent::Inputs, 1), "{src:?}");
-        assert_eq!(dst.streams.first().map(|s| (s.channels, s.flows)), Some((32, 4)));
-        let all = out.lock().unwrap();
-        let frames = all.len() / 32;
-        assert!(frames > 5 * 48_000, "frames recebidos: {frames}");
-        // Loopback do Windows perde pacotes; cada perda vira um trecho ocultado (decai a zero). Por isso
-        // compara a média: ~ o valor do canal (menos o que foi ocultado) e sempre crescente com o canal.
-        let mut prev = 0.0f32;
-        for ch in 0..32 {
-            let col: Vec<f32> = all.as_chunks::<32>().0.iter().skip(4 * 48_000).take(48_000).map(|f| f[ch]).collect();
-            let mean = col.iter().sum::<f32>() / col.len() as f32;
-            let expected = (ch + 1) as f32 / 80.0;
-            assert!(mean > expected * 0.8 && mean < expected * 1.1, "canal {ch}: média {mean}, esperado {expected}");
-            assert!(mean > prev, "canal {ch} misturado com o vizinho: {mean} <= {prev}");
-            prev = mean;
+        let stats = engine.stats(2_000_000).jitter;
+        assert!(stats.received > 1_900, "{stats:?}");
+        assert_eq!((stats.lost, stats.underruns), (0, 0), "{stats:?}");
+        assert!(measured >= 71_000, "frames úteis medidos: {measured}");
+        for (ch, (sum, level)) in sums.into_iter().zip(levels).enumerate() {
+            let mean = sum / measured as f64;
+            assert!((mean - f64::from(level)).abs() < 0.002, "canal {ch}: média {mean}, esperado {level}");
         }
     }
 
@@ -1195,86 +1228,52 @@ mod tests {
         assert!(invalid_b_is_rejected());
     }
 
-    /// Cue no fone do técnico: o motor segue o relógio da placa de som (que aqui roda 80 ppm adiantado).
     #[test]
     fn cue_destination_follows_the_sound_device_clock() {
-        let _realtime = REALTIME_TEST.lock().unwrap_or_else(|error| error.into_inner());
-        // Diagnóstico: quanto o `sleep(1 ms)` realmente dura nesta máquina (o laço do destino depende disso).
-        let sleeps: Vec<f64> = (0..200)
-            .map(|_| {
-                let t = Instant::now();
-                thread::sleep(POLL);
-                t.elapsed().as_secs_f64() * 1e3
-            })
-            .collect();
-        let sleep_info = format!(
-            "sleep(1ms): média {:.2} ms, máx {:.2} ms",
-            sleeps.iter().sum::<f64>() / sleeps.len() as f64,
-            sleeps.iter().cloned().fold(0.0, f64::max)
-        );
         let queue: Arc<Mutex<VecDeque<f32>>> = Arc::default();
-        let sock = udp_socket("127.0.0.1:0".parse().unwrap()).unwrap();
-        sock.set_nonblocking(true).unwrap();
-        let port = sock.local_addr().unwrap().port();
-        let key = BridgeKey::from_code("culto-2024");
-        let (stop, status) = (Arc::new(AtomicBool::new(false)), SharedStatus::default());
-        let (sp, st, q) = (stop.clone(), status.clone(), queue.clone());
-        let rx = thread::spawn(move || {
-            let peaks: [AtomicU32; 2] = Default::default();
-            run_destination(&sock, &key, OutputSink { queue: q, tap: None }, &sp, &st, &peaks, None);
-        });
+        let mut engine = DestinationEngine::new(OutputSink { queue: queue.clone(), tap: None });
+        let mut transport = TimedLoopback::new(2, SampleFormat::F32);
+        let mut written = Vec::new();
+        let mut next_read_us = 100_000.0;
+        let device_period_us = 240.0 / (48_000.0 * 1.00008) * 1_000_000.0;
+        let mut played = Vec::new();
+        let mut starves = 0;
 
-        // "Placa de som": a cada 5 ms puxa 240 frames (+80 ppm) e registra o que tocou e as faltas.
-        let played: Arc<Mutex<(Vec<f32>, Vec<Instant>)>> = Arc::default();
-        let (dq, dp, dstop) = (queue.clone(), played.clone(), stop.clone());
-        let drain = thread::spawn(move || {
-            let t0 = Instant::now();
-            let mut n = 0u64;
-            while !dstop.load(Ordering::Relaxed) {
-                let due = t0 + Duration::from_secs_f64(n as f64 * 240.0 / (48_000.0 * 1.00008));
-                // A placa de verdade é movida por interrupção de hardware, sem o agrupamento de timers do macOS
-                // (`sleep(1 ms)` dura ~10 ms no runner macOS): espera o prazo girando, para o relógio simulado ser preciso.
-                while Instant::now() < due {
-                    thread::yield_now();
+        for now_us in (0..6_000_000u64).step_by(500) {
+            if now_us.is_multiple_of(20_000) {
+                let first_frame = now_us * 48 / 1000;
+                written.clear();
+                for frame in first_frame..first_frame + 960 {
+                    let sample = (std::f64::consts::TAU * 440.0 * frame as f64 / 48_000.0).sin() as f32 * 0.5;
+                    written.extend_from_slice(&[sample, sample]);
                 }
-                n += 1;
-                let mut q = dq.lock().unwrap();
-                let mut p = dp.lock().unwrap();
-                if q.len() >= 480 {
+                transport.push_block(now_us, &written);
+            }
+            // Em cada bloco de 50 ms, força um intervalo de 10 ms entre chamadas do receptor.
+            if now_us % 50_000 >= 10_000 || now_us.is_multiple_of(50_000) {
+                transport.deliver(now_us, &mut engine);
+            }
+            if now_us as f64 >= next_read_us {
+                next_read_us += device_period_us;
+                let mut pending = queue.lock().unwrap();
+                if pending.len() >= 480 {
                     for _ in 0..240 {
-                        let l = q.pop_front().unwrap();
-                        q.pop_front();
-                        p.0.push(l);
+                        played.push(pending.pop_front().unwrap());
+                        pending.pop_front().unwrap();
                     }
-                } else if !p.0.is_empty() {
-                    p.1.push(Instant::now());
+                } else {
+                    starves += 1;
                 }
             }
-        });
+        }
 
-        let mut c = cfg(BridgeRole::Source, port, "culto-2024");
-        c.content = BridgeContent::Cue;
-        let (source, tx) = start_source(&c, 48_000).unwrap();
-        stream_sine(&tx, 6);
-        thread::sleep(Duration::from_millis(400));
-        let src = source.snapshot();
-        source.stop();
-        stop.store(true, Ordering::Relaxed);
-        rx.join().unwrap();
-        drain.join().unwrap();
-        let dst = status.lock().unwrap().clone();
-
-        let (audio, starves) = &*played.lock().unwrap();
-        assert!(audio.len() > 5 * 48_000, "tocou {} frames, faltas {}; {sleep_info}; origem: {src:?}; destino: {dst:?}", audio.len(), starves.len());
-        // shortcut: os runners Windows e macOS do CI são compartilhados e de poucas CPUs (mediram 5 e 24 faltas); local segue estrito.
-        let max_starves = match (std::env::var_os("CI").is_some(), cfg!(windows), cfg!(target_os = "macos")) {
-            (true, true, _) => 12,
-            (true, _, true) => 30,
-            _ => 2,
-        };
-        assert!(starves.len() <= max_starves, "a placa ficou sem áudio {} vezes; tocou {} frames; {sleep_info}; origem: {src:?}; destino: {dst:?}", starves.len(), audio.len());
-        let tail = &audio[2 * 48_000..4 * 48_000];
+        let stats = engine.stats(6_000_000).jitter;
+        assert_eq!((stats.lost, stats.underruns, starves), (0, 0, 0), "{stats:?}");
+        assert!(played.len() > 5 * 48_000, "frames tocados: {}", played.len());
+        let tail = &played[2 * 48_000..4 * 48_000];
         let crossings = tail.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
-        assert!((680..=900).contains(&crossings), "440 Hz por 2 s esperado, cruzamentos = {crossings}");
+        assert!((870..=890).contains(&crossings), "440 Hz por 2 s esperado, cruzamentos = {crossings}");
+        let max_step = tail.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+        assert!(max_step < 0.04, "clique no Cue: {max_step}");
     }
 }
